@@ -1,0 +1,10 @@
+# Screenshots are documentation, not part of the drop-in release archive.
+media/ export-ignore
+
+# Vendored binaries and fonts must not be line-ending normalized.
+lib/mimgui/** -text
+resource/** -text
+
+*.dll binary
+*.ttf binary
+*.png binary
