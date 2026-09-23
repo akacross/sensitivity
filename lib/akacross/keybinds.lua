@@ -40,22 +40,41 @@
     settings window open cannot capture each other's keys.
 ]]
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.3.1' }
 
-local imgui = require('mimgui')
+local imgui = require('akacross.mimgui')
 local scaleM = require('akacross.scale')
 local imgui_funcs = require('akacross.imgui_funcs')
 local style = require('akacross.style')
 local vk = require('vkeys')
+local hotkeys = require('akacross.hotkeys')
 
--- Abbreviations, so a chord reads as "ALT + M" rather than spilling the row.
+--[[
+    Abbreviations, so a chord reads as "ALT + M" rather than spilling the row.
+
+    KEYED ON WHAT vkeys ACTUALLY RETURNS. Eight of the eleven entries this
+    table shipped with were keyed on names vkeys does not produce - 'Left
+    Menu', 'Left Control', 'Spacebar', 'Escape' - so they never matched and
+    every mod on this runtime has been drawing "Left Alt" and "Left Ctrl" at
+    full width. Only the two shift entries were ever live.
+
+    The names below were read out of lib/vkeys.lua rather than assumed, and
+    keybinds_test walks the whole table against it, so an entry that stops
+    matching is a failing test instead of a silently long label.
+]]
 local KEY_SHORT = {
-    ['Left Control'] = 'LCTRL', ['Right Control'] = 'RCTRL',
-    ['Left Shift'] = 'LSHIFT',  ['Right Shift'] = 'RSHIFT',
-    ['Left Menu'] = 'LALT',     ['Right Menu'] = 'RALT',
-    ['Menu'] = 'ALT', ['Control'] = 'CTRL', ['Shift'] = 'SHIFT',
-    ['Spacebar'] = 'SPACE', ['Escape'] = 'ESC',
+    ['Left Ctrl']  = 'LCTRL',  ['Right Ctrl']  = 'RCTRL',
+    ['Left Shift'] = 'LSHIFT', ['Right Shift'] = 'RSHIFT',
+    ['Left Alt']   = 'LALT',   ['Right Alt']   = 'RALT',
+    ['Alt'] = 'ALT', ['Ctrl'] = 'CTRL', ['Shift'] = 'SHIFT',
+    ['Space'] = 'SPACE', ['Esc'] = 'ESC',
+    -- Named the way the game's own controls menu names them, so a mod bind and
+    -- a game bind read the same in two tabs of one settings panel.
+    ['Left Button'] = 'MOUSE1', ['Right Button'] = 'MOUSE2',
+    ['Middle Button'] = 'MOUSE3',
+    ['X Button 1'] = 'MOUSE4', ['X Button 2'] = 'MOUSE5',
 }
+M.KEY_SHORT = KEY_SHORT
 
 local function keyName(id)
     local ok, name = pcall(vk.id_to_name, id)
@@ -101,43 +120,11 @@ M.bindLabel = bindLabel
 ]]
 
 --- Snapshot the chords as they ship. Call BEFORE the config set loads.
-function M.captureDefaults(binds)
-    local out = {}
-    for name, bind in pairs(binds) do
-        if type(bind) == 'table' and bind.Keys and bind.Types then
-            local keys, types = {}, {}
-            for i, v in ipairs(bind.Keys) do keys[i] = v end
-            for i, v in ipairs(bind.Types) do types[i] = v end
-            out[name] = {Keys = keys, Types = types}
-        end
-    end
-    return out
-end
-
---- Put every captured bind back to its shipped chord.
-function M.restoreDefaults(binds, defaults)
-    for name, def in pairs(defaults) do
-        local bind = binds[name]
-        if bind then
-            bind.Keys, bind.Types = {}, {}
-            for i, v in ipairs(def.Keys) do bind.Keys[i] = v end
-            for i, v in ipairs(def.Types) do bind.Types[i] = v end
-        end
-    end
-end
-
---- True when NOT ONE bind has a key. The signature of a config written by a
---- build whose clear hook wiped every bind and then saved the emptied table -
---- a state that reloads itself forever, because the empty file keeps restoring
---- the empty lists. One cleared bind is a user's choice; all of them is damage.
-function M.noneBound(binds)
-    for _, bind in pairs(binds) do
-        if type(bind) == 'table' and bind.Keys and #bind.Keys > 0 then
-            return false
-        end
-    end
-    return true
-end
+M.captureDefaults = hotkeys.captureDefaults
+M.restoreDefaults = hotkeys.restoreDefaults
+M.noneBound = hotkeys.noneBound
+M.clearSaved = hotkeys.clearSaved
+M.poller = hotkeys.poller
 
 -- Which bind is currently capturing, or nil.
 local capturing = nil
@@ -145,6 +132,20 @@ local capturePressed = {}
 
 local MODIFIERS = {[16]=true,[17]=true,[18]=true,[160]=true,[161]=true,
                    [162]=true,[163]=true,[164]=true,[165]=true}
+
+-- Declared here rather than beside pollMouseCapture, which is its other
+-- caller: a local defined after captureKey would resolve inside it as a nil
+-- global, and both capture paths have to end a chord the same way.
+local function finishChord()
+    local bind = capturing.bind
+    bind.Keys, bind.Types = {}, {}
+    for i, id in ipairs(capturePressed) do
+        bind.Keys[i] = id
+        bind.Types[i] = (i < #capturePressed) and 'KeyDown' or capturing.trigger
+    end
+    capturing, capturePressed = nil, {}
+end
+
 
 --- captureKey(vkey) -> consumed
 --- Called from the entry's onWindowMessage while a rebind is armed. Returns
@@ -167,17 +168,69 @@ function M.captureKey(vkey)
     end
     capturePressed[#capturePressed + 1] = vkey
 
-    if not MODIFIERS[vkey] then
-        local bind = capturing.bind
-        bind.Keys, bind.Types = {}, {}
-        for i, id in ipairs(capturePressed) do
-            bind.Keys[i] = id
-            -- every key but the last is a hold; the last is the trigger
-            bind.Types[i] = (i < #capturePressed) and 'KeyDown' or capturing.trigger
-        end
-        capturing, capturePressed = nil, {}
-    end
+    -- every key but the last is a hold; the last is the trigger
+    if not MODIFIERS[vkey] then finishChord() end
     return true
+end
+
+-- Feed a Windows message into the active rebind. The caller decides whether
+-- chat/dialog focus permits capture and consumes the message when true.
+function M.captureMessage(msg, wparam)
+    if msg ~= 256 and msg ~= 260 then return false end -- WM_KEYDOWN / WM_SYSKEYDOWN
+    return capturing ~= nil and M.captureKey(wparam)
+end
+
+--[[
+    MOUSE BUTTONS IN A MOD CHORD
+
+    None of the mods on this runtime could bind one, and the reason was
+    structural rather than deliberate: capture lives in onWindowMessage, which
+    sees WM_KEYDOWN and never sees a click. So every settings window here
+    offered a keyboard-only editor while the game itself has had mouse
+    bindings since 2004.
+
+    The five buttons Windows gives a virtual key are bindable:
+
+        VK_LBUTTON 1   VK_RBUTTON 2   VK_MBUTTON 4
+        VK_XBUTTON1 5  VK_XBUTTON2 6
+
+    THE WHEEL IS NOT, and cannot be. A bind is polled - isKeyDown, or
+    keycheck() over the chord - and the wheel has no virtual key to poll,
+    because it has no held state to report. The game can bind it because
+    CControllerConfigManager consumes wheel EVENTS; a chord that has to answer
+    "is it down right now" has nothing to answer with. akacross.controls_ui
+    does offer the wheel, for the game's own bindings, and that difference is
+    real rather than an oversight.
+
+    A mouse button is never a modifier, so it always ends the chord: ALT+MOUSE1
+    is expressible, MOUSE1+ALT is not, which matches how the keyboard capture
+    treats any non-modifier.
+]]
+local IMGUI_MOUSE_VK = {[0] = 1, [1] = 2, [2] = 4, [3] = 5, [4] = 6}
+
+-- Held from the frame a click is captured until the mouse is released again.
+-- ImGui buttons activate on release, so without this the release of the very
+-- click just bound would immediately re-arm whichever row is under the cursor.
+local swallowClicks = false
+
+--- Poll ImGui for a mouse press while a rebind is armed. Called at the top of
+--- render(), before any widget, so the press is claimed by the armed row
+--- rather than by whatever is under the cursor.
+local function pollMouseCapture()
+    if swallowClicks and imgui_funcs.mouseAllUp() then swallowClicks = false end
+    if not capturing then return end
+
+    local button = imgui_funcs.mouseCapture(false)
+    if not button then return end
+    local id = IMGUI_MOUSE_VK[button]
+    if not id then return end
+
+    for _, held in ipairs(capturePressed) do
+        if held == id then return end
+    end
+    capturePressed[#capturePressed + 1] = id
+    finishChord()
+    swallowClicks = true
 end
 
 function M.isCapturing() return capturing ~= nil end
@@ -202,6 +255,7 @@ function M.cancel() capturing, capturePressed = nil, {} end
     a shared row list can name a bind a given mod does not have.
 ]]
 function M.render(binds, rows, extras)
+    pollMouseCapture()
     style.section("Keybinds")
 
     for _, row in ipairs(rows) do
@@ -215,20 +269,22 @@ function M.render(binds, rows, extras)
 
             local armed = capturing and capturing.bind == bind
             local caption = armed and "press a key..." or bindLabel(bind)
-            if imgui.Button(("%s##%s_key"):format(caption, row.key), imgui.ImVec2(scaleM.f(170), 0)) then
+            if imgui.Button(("%s##%s_key"):format(caption, row.key), imgui.ImVec2(scaleM.f(170), 0))
+               and not swallowClicks then
                 if armed then
                     capturing, capturePressed = nil, {}
                 else
                     capturing = {bind = bind, trigger = row.trigger or 'KeyPressed'}
                     capturePressed = {}
+                    imgui_funcs.mouseCaptureReset()
                 end
             end
             imgui_funcs.CustomTooltip(armed
-                and "Press the key or chord to bind. ESC cancels."
-                or "Click, then press the key or chord. Hold modifiers first (ALT, CTRL, SHIFT).")
+                and "Press the key, chord or mouse button to bind. ESC cancels."
+                or "Click, then press a key, chord or mouse button.\nHold modifiers first (ALT, CTRL, SHIFT). The wheel cannot be bound.")
 
             imgui.SameLine()
-            if imgui.Button(("Clear##%s_clr"):format(row.key)) then
+            if imgui.Button(("Clear##%s_clr"):format(row.key)) and not swallowClicks then
                 bind.Keys, bind.Types = {}, {}
                 if armed then capturing, capturePressed = nil, {} end
             end

@@ -103,7 +103,7 @@
 
 local ffi = require 'ffi'
 
-local M = { _VERSION = '0.3.2' }
+local M = { _VERSION = '0.4.1' }
 
 if not pcall(ffi.typeof, 'acp_Pad') then
     ffi.cdef[[
@@ -211,11 +211,22 @@ local mouseOld  = ffi.cast('acp_MouseControllerState*', 0xB7342C)
 
 -- CCamera::m_fMouseAccelVertical (0xB6EC18) and m_fMouseAccelHorzntl
 -- (0xB6EC1C). Statics, not members of TheCamera.
+--
+-- The horizontal one is shared ground and this module is not its owner.
+-- akacross.settings maps it as `mouseSensitivity`, because the Options
+-- screen's Mouse Sensitivity slider is literally this float (0x5735EA) and it
+-- is the one of the pair that CMenuManager saves to gta_sa.set. Reading it
+-- here is free; writing it is what setMouseSensitivity below warns about, and
+-- nothing in the suite does. sensitivity.lua scales the per-frame look delta
+-- instead and never touches either address.
 local mouseAccelV = ffi.cast('float*', 0xB6EC18)
 local mouseAccelH = ffi.cast('float*', 0xB6EC1C)
 
 M.MAX_PADS = 2
 M.PRESSED  = 255
+
+-- Direction reported by getSniperZoomMode.
+M.ZOOM = { OUT = 0, IN = 1 }
 
 -- eButtonId, from Scripts/RunningScript.h. These are the values the 00E1 /
 -- 00E2 opcodes and setGameKeyState take.
@@ -380,6 +391,61 @@ end
 function M.accelerateButton(padIndex)
     if M.getMode(padIndex) == 3 then return nil end
     return M.BUTTON.CROSS
+end
+
+-- Sniper zoom is not a CPad field, it is a pair of predicates over NewState,
+-- and the pair does not agree with itself on which button means what:
+--
+--                          modes 0, 1, 3                mode 2
+--     SniperZoomIn    LeftShoulder2  || Square       Triangle
+--     SniperZoomOut   RightShoulder2 || Cross        Square
+--
+-- Square is zoom IN in the common modes and zoom OUT in mode 2, which is the
+-- reason to read these through named helpers rather than testing the buttons
+-- by hand. Both functions open with the same DisablePlayerControls guard as
+-- the rest of CPad, and both return false for any Mode above 3.
+--
+-- Reimplemented rather than called. The originals are __thiscall bools, and
+-- their mode 2 branch ends in `setne al` over an EAX that still holds Mode
+-- from the `movzx` above it, so the return is 2 or 3 in the false case and
+-- only AL is meaningful. Reading it back as an int32 through ffi.cast gets
+-- that wrong; five int16 loads in Lua cannot.
+
+--- CPad::SniperZoomIn (0x540B30).
+---@param padIndex number|nil default 0
+---@return boolean
+function M.sniperZoomIn(padIndex)
+    local pad = M.getPad(padIndex)
+    if pad.DisablePlayerControls ~= 0 then return false end
+    local mode = pad.Mode
+    if mode == 2 then return pad.NewState.ButtonTriangle ~= 0 end
+    if mode > 3 or mode < 0 then return false end
+    return pad.NewState.LeftShoulder2 ~= 0 or pad.NewState.ButtonSquare ~= 0
+end
+
+--- CPad::SniperZoomOut (0x540B80).
+---@param padIndex number|nil default 0
+---@return boolean
+function M.sniperZoomOut(padIndex)
+    local pad = M.getPad(padIndex)
+    if pad.DisablePlayerControls ~= 0 then return false end
+    local mode = pad.Mode
+    if mode == 2 then return pad.NewState.ButtonSquare ~= 0 end
+    if mode > 3 or mode < 0 then return false end
+    return pad.NewState.RightShoulder2 ~= 0 or pad.NewState.ButtonCross ~= 0
+end
+
+--- Which way the sniper scope is being zoomed this frame, if either.
+--- Out wins a tie, which is reachable: in modes 0, 1 and 3 nothing stops
+--- LeftShoulder2 and Cross being down together, and the game itself resolves
+--- that the same way, by testing zoom out first.
+---@param padIndex number|nil default 0
+---@return boolean zooming
+---@return number|nil direction M.ZOOM.OUT or M.ZOOM.IN
+function M.getSniperZoomMode(padIndex)
+    if M.sniperZoomOut(padIndex) then return true, M.ZOOM.OUT end
+    if M.sniperZoomIn(padIndex) then return true, M.ZOOM.IN end
+    return false
 end
 
 --- CPad::NewMouseControllerState (0xB73418), for callers that want the raw

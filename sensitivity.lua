@@ -1,6 +1,6 @@
 script_name("sensitivity")
 script_description("Look speed while walking and while aiming.")
-script_version("0.4.0")
+script_version("0.4.1")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
@@ -28,7 +28,7 @@ script_url("https://akacross.net/")
 local thisScriptRef = thisScript()
 local scriptName    = thisScriptRef.name
 local scriptVersion = tostring(thisScriptRef.version or '')
-if scriptVersion == '' then scriptVersion = '0.4.0' end
+if scriptVersion == '' then scriptVersion = '0.4.1' end
 local shortName     = "sensitivity"
 
 local terminating = false
@@ -41,6 +41,8 @@ local REQUIRED = {
     {'ffi',             'ffi (LuaJIT)'},
     {'akacross.pad',    'lib/akacross/pad.lua'},
     {'akacross.config', 'lib/akacross/config.lua'},
+    {'akacross.chat',   'lib/akacross/chat.lua'},
+    {'akacross.hotkeys','lib/akacross/hotkeys.lua'},
 }
 
 local mods = {}
@@ -57,16 +59,20 @@ end
 local ffi     = mods['ffi']
 local pad     = mods['akacross.pad']
 local configM = mods['akacross.config']
+local chatM   = mods['akacross.chat']
+local hotkeysM = mods['akacross.hotkeys']
 
 local UI_MODULES = {
-    {'imgui',     'mimgui'},
+    {'imgui',     'akacross.mimgui'},
     {'scaleM',    'akacross.scale'},
     {'windowM',   'akacross.window'},
     {'cursorM',   'akacross.cursor'},
+    {'notification','akacross.notifications'},
     {'styleM',    'akacross.style'},
     {'keybindsM', 'akacross.keybinds'},
     {'interfaceM', 'akacross.interface'},
     {'imguiF',    'akacross.imgui_funcs'},
+    {'fontAtlasM','akacross.font_atlas'},
 }
 local ui = {}
 local hasUI = true
@@ -84,41 +90,13 @@ if not hasUI then
         :format(shortName:upper()))
 end
 
-pcall(require, 'akacross.functions')
-
-local PRESS_LOCAL = {
-    KeyDown = isKeyDown,
-    KeyJustPressed = isKeyJustPressed,
-    KeyPressed = wasKeyPressed,
-    KeyReleased = wasKeyReleased,
-}
-local function chordDown(bind)
-    if type(keycheck) == 'function' then return keycheck(bind) end
-    if not bind.Types or not bind.Keys or #bind.Keys == 0 then return false end
-    for i = 1, #bind.Keys do
-        local press = PRESS_LOCAL[bind.Types[i]]
-        if not press or not press(bind.Keys[i]) then return false end
-    end
-    return true
-end
-
 -- ---------------------------------------------------------------------------
 -- Chat helper
 -- ---------------------------------------------------------------------------
-local CLR_GREY   = 0xC8C8C8
-local CLR_GREEN  = 0x6BE86B
-local CLR_YELLOW = 0xE8E86B
-local CLR_RED    = 0xE86B6B
-local CLR_BLUE   = 0x6BB6E8
-
-local function say(message, color)
-    if type(isSampAvailable) ~= 'function' or not isSampAvailable() then return end
-    sampAddChatMessage(("{%06x}[%s]{FFFFFF} %s"):format(color or CLR_GREY, scriptName, message), -1)
-end
-
-local function log(message)
-    print(("[%s] %s"):format(shortName:upper(), message))
-end
+local C = chatM.colors
+local CLR_GREY, CLR_GREEN, CLR_YELLOW, CLR_RED, CLR_BLUE =
+    C.grey, C.green, C.yellow, C.red, C.blue
+local say, log = chatM.helpers(scriptName, shortName)
 
 -- ---------------------------------------------------------------------------
 -- Weapons / ranges
@@ -244,27 +222,10 @@ local function updateMenuInteraction()
     menuInteractive[0] = holdCursor[0] or chatInputActive()
 end
 
-local function captureBindDefaults(binds)
-    local out = {}
-    for name, bind in pairs(binds) do
-        local keys, types = {}, {}
-        for i, v in ipairs(bind.Keys) do keys[i] = v end
-        for i, kind in ipairs(bind.Types) do types[i] = kind end
-        out[name] = {Keys = keys, Types = types}
-    end
-    return out
-end
-local DEFAULT_BINDS = captureBindDefaults(Keybinds)
+local DEFAULT_BINDS = hotkeysM.captureDefaults(Keybinds)
 
 local function restoreDefaultKeybinds()
-    for name, def in pairs(DEFAULT_BINDS) do
-        local bind = Keybinds[name]
-        if bind then
-            bind.Keys, bind.Types = {}, {}
-            for i, key in ipairs(def.Keys) do bind.Keys[i] = key end
-            for i, kind in ipairs(def.Types) do bind.Types[i] = kind end
-        end
-    end
+    hotkeysM.restoreDefaults(Keybinds, DEFAULT_BINDS)
 end
 
 local screenRes, mousePos, windows
@@ -299,13 +260,7 @@ local cfg = configM.open('sens')
 cfg:register('settings', Settings)
 cfg:register('multipliers', Multipliers)
 cfg:register('overrides', Overrides)
-cfg:register('keybinds', Keybinds, {clear = function(t, raw)
-    for name, bind in pairs(t) do
-        if type(bind) == 'table' and raw:find('"' .. name .. '"', 1, true) then
-            bind.Keys, bind.Types = {}, {}
-        end
-    end
-end})
+cfg:register('keybinds', Keybinds, {clear = hotkeysM.clearSaved})
 if hasUI then cfg:register('windows', Windows) end
 
 local hadJson = fileReadable(cfg.dir .. 'settings.json')
@@ -397,11 +352,7 @@ for i = 1, #WEAPONS do
 end
 if configSanitized then cfg:save() end
 
-local anyBound = false
-for _, bind in pairs(Keybinds) do
-    if #bind.Keys > 0 then anyBound = true break end
-end
-if not anyBound then
+if hotkeysM.noneBound(Keybinds) then
     restoreDefaultKeybinds()
     cfg:save('keybinds')
     log("every keybind was empty on load; shipped chords restored")
@@ -802,31 +753,15 @@ local keyFunctions = {
     Look = toggleLook,
 }
 
-local bindOrder = {}
-for name in pairs(Keybinds) do bindOrder[#bindOrder + 1] = name end
-table.sort(bindOrder, function(a, b) return #Keybinds[a].Keys > #Keybinds[b].Keys end)
-
-local BIND_DEBOUNCE = 0.25
-local lastFired = {}
-
-local function pollKeybinds()
-    if ui.keybindsM and ui.keybindsM.isCapturing() then return end
-    if inputBusy() then return end
-    local now = os.clock()
-    for _, name in ipairs(bindOrder) do
-        local bind = Keybinds[name]
-        if bind.Toggle[0] and #bind.Keys > 0 and #bind.Types > 0 and chordDown(bind) then
-            if not lastFired[name] or (now - lastFired[name]) >= BIND_DEBOUNCE then
-                lastFired[name] = now
-                local fn = keyFunctions[name]
-                if fn then
-                    local ok, err = pcall(fn)
-                    if not ok then log(("bind %s error: %s"):format(name, tostring(err))) end
-                end
-            end
-        end
-    end
-end
+local pollKeybinds = hotkeysM.poller(Keybinds, keyFunctions, {
+    debounce = 0.25,
+    allow = function()
+        return not (ui.keybindsM and ui.keybindsM.isCapturing()) and not inputBusy()
+    end,
+    report = function(name, err)
+        log(("bind %s error: %s"):format(name, tostring(err)))
+    end,
+})
 
 -- ---------------------------------------------------------------------------
 -- Settings window
@@ -836,6 +771,7 @@ local uiScaleDirty = false
 if hasUI then
     local imgui = ui.imgui
     local scaleM, windowM, cursorM, styleM = ui.scaleM, ui.windowM, ui.cursorM, ui.styleM
+    local notification = ui.notification
     local imguiF = ui.imguiF
 
     local SETTINGS_DESIGN = {w = 640, h = 540}
@@ -848,39 +784,19 @@ if hasUI then
         getWorkingDirectory() .. '\\resource\\fonts\\SamsungSans-Medium.ttf',
         getFolderPath(0x14) .. '\\trebucbd.ttf',
     }
-    local fontDefaultPath, fontBakedFactor
-    local fontRebuildDisabled = false
+    local fontDefaultPath
+    local fontAtlas = ui.fontAtlasM.new{
+        imgui = imgui,
+        scale = scaleM,
+        label = shortName:upper(),
+        ready = function() return fontDefaultPath ~= nil end,
+        build = function(fonts)
+            fonts:AddFontFromFileTTF(fontDefaultPath, scaleM.font(UI_FONT_PX))
+        end,
+    }
 
     local function rebuildFontAtlas()
-        if not fontDefaultPath then
-            if fontBakedFactor then
-                imgui.GetIO().FontGlobalScale = scaleM.get() / fontBakedFactor
-            end
-            return
-        end
-        if fontRebuildDisabled then
-            if fontBakedFactor then
-                imgui.GetIO().FontGlobalScale = scaleM.get() / fontBakedFactor
-            end
-            return
-        end
-        local ok, err = pcall(function()
-            imgui.InvalidateFontsTexture()
-            local fonts = imgui.GetIO().Fonts
-            fonts:Clear()
-            fonts:AddFontFromFileTTF(fontDefaultPath, scaleM.font(UI_FONT_PX))
-            imgui.CreateFontsTexture()
-        end)
-        if ok then
-            fontBakedFactor = scaleM.get()
-            imgui.GetIO().FontGlobalScale = 1.0
-        else
-            fontRebuildDisabled = true
-            if fontBakedFactor then
-                imgui.GetIO().FontGlobalScale = scaleM.get() / fontBakedFactor
-            end
-            log("font atlas rebuild failed, fell back to FontGlobalScale: " .. tostring(err))
-        end
+        return fontAtlas:rebuild()
     end
 
     local function commitUIScale()
@@ -896,14 +812,9 @@ if hasUI then
         scaleM.recompute(Settings.uiScale[0])
         local okDpi, dpi = pcall(function() return imgui.GetDpiScale() end)
         scaleM.setDpi(okDpi and dpi or 1.0)
-        fontBakedFactor = scaleM.get()
+        fontAtlas:seed()
         imgui.GetIO().FontGlobalScale = 1.0
-        for _, path in ipairs(fontPaths) do
-            if doesFileExist(path) then
-                fontDefaultPath = path
-                break
-            end
-        end
+        fontDefaultPath = ui.fontAtlasM.firstExisting(fontPaths)
         rebuildFontAtlas()
         styleM.apply(ACCENT, ACCENT_DIM)
     end)
@@ -1127,15 +1038,9 @@ if hasUI then
         end
     end
 
-    local bodyArea = imgui.ImVec2(0, 0)
-    local function bodySize()
-        local avail = imgui.GetContentRegionAvail()
-        local st = imgui.GetStyle()
-        local footer = imgui.GetFrameHeightWithSpacing() + st.ItemSpacing.y + st.WindowPadding.y
-        bodyArea.x = 0
-        bodyArea.y = math.max(avail.y - footer, scaleM.i(120))
-        return bodyArea
-    end
+    --- Height for a tab body: measured, never guessed. See akacross.style,
+    --- which owns the rule now - this was one of ten identical copies of it.
+    local bodySize = styleM.tabBodySize
 
     local function drawLook()
         local info = liveInfo()
@@ -1293,6 +1198,7 @@ if hasUI then
         dragging = ffi.new('bool[1]', true),
         titlebarHeight = ffi.new('int[1]', 30),
         overlay = ffi.new('bool[1]', false),
+        role = windowM.ROLE_WINDOW,
         allowCursor = menuInteractive,
         -- Test-look must stop ImGui eating mouse delta, except while chat has
         -- already taken camera input and the panel should remain usable.
@@ -1347,7 +1253,7 @@ if hasUI then
             imgui.Separator()
             if imgui.Button("Save") then
                 saveConfig()
-                say("Settings saved.", CLR_GREEN)
+                notification.Notification(scriptName, "Settings saved.", "success", 5.0)
             end
             imgui.SameLine()
             if imgui.Button("Copy") then copySettings() end
@@ -1368,7 +1274,7 @@ if hasUI then
                 uiScaleDirty = true
                 windows:buildSizes()
                 saveConfig()
-                say("Settings reset to defaults.", CLR_YELLOW)
+                notification.Notification(scriptName, "Settings reset to defaults.", "warn", 6.0)
             end
             imgui.SameLine()
             if imgui.Button("Close") then Windows.states.Settings[0] = false end
@@ -1388,12 +1294,16 @@ if hasUI then
     end,
     function()
         mousePos.x, mousePos.y = getCursorPos()
+        notification.RenderNotifications()
         windows:render()
+        notification.RenderModalNotifications()
     end)
 
     cursorM.setup{guards = {spawned = false, chatInput = false}}
     cursorM.attach(mainFrame)
     windows:attachCursor(cursorM, scriptName)
+    windows:attachLayers(scriptName)
+    notification.AttachCursor(cursorM, scriptName)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1429,7 +1339,7 @@ function onWindowMessage(msg, wparam, lparam)
             and not checkChatDialogScoreboardConsolePause(true, true, false, true, false) then
             return
         end
-        if ui.keybindsM.isCapturing() and ui.keybindsM.captureKey(wparam) then
+        if ui.keybindsM.captureMessage(msg, wparam) then
             consumeWindowMessage(true, false)
             return
         end
