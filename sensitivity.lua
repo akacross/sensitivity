@@ -1,26 +1,65 @@
 script_name("sensitivity")
-script_description("Look speed while walking and while aiming.")
-script_version("0.4.1")
+script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
+script_version("0.5.0")
 script_authors("akacross")
 script_url("https://akacross.net/")
 
 --[[
-    sensitivity - two look speeds: walking, and aiming.
+    sensitivity - one main look sensitivity, and multipliers on top of it.
 
-    Normal is how fast the camera looks when you are not aiming. Aiming is
-    how fast it looks while ADS / RMB. 1.00 is the game's own speed. A per-gun
-    row, when ticked, replaces Aiming for that gun only.
+    THE MODEL (schema 5)
+    --------------------
+        on foot   main
+        vehicle   main x Vehicle
+        aiming    main x ADS x Weapon[held gun]
 
-    These are independent. Aiming 0.50 is half speed while aimed - it is not
-    multiplied by Normal. 0.2.x stored CS2-style ratios (ADS = Normal x Zoom);
-    schema 3 converted those back to the speed you actually felt.
+    main 1.00 is the game's own speed at whatever the Options menu Mouse
+    Sensitivity is set to. Every multiplier defaults to 1.00, so a weapon at
+    1.00 aims exactly like ADS, and ADS 1.00 turns exactly like walking. This
+    is the Counter-Strike 2 shape (sensitivity x zoom_sensitivity_ratio).
 
-    The slider track windows around the current value so it does not skip
-    steps. Hover and scroll to nudge; Shift is finer. The track width follows
-    the nudge step, so there is no separate "Track" control.
+    0.4.x stored Normal and Aiming as independent speeds and per-gun values as
+    ticked overrides; schema 5 converts those to ratios on load so the speed
+    you felt is the speed you keep. The old files are left in place, so
+    downgrading still works.
 
-    Input is akacross.pad.scaleMouseDelta (per-frame look delta). The
-    options-menu accel pair is never written.
+    HOW IT IS APPLIED
+    -----------------
+    akacross.pad.scaleMouseDelta multiplies this frame's raw mouse counts in
+    CPad::NewMouseControllerState (0xB73418) before TheCamera.Process reads
+    them. Linear, live, and nothing persists: the Options pair at
+    0xB6EC18 / 0xB6EC1C is never written, so gta_sa.set is never touched.
+
+    CAMERA MATH (cm/360)
+    --------------------
+    Every mouse-driven camera adds, per raw DirectInput count (CPad::UpdateMouse
+    0x53F3C0 copies DIMOUSESTATE2.lX as-is, gta-reversed Pad.cpp):
+
+        yaw radians per count = k * (FOV / 80) * CCamera::m_fMouseAccelHorzntl
+
+    m_fMouseAccelHorzntl is 0xB6EC1C, 0.0025 by default (MenuManager.cpp), and
+    the menu slider keeps it between 1/3200 and 1/200. k and FOV per camera,
+    read from gta_sa.exe 1.0 US because gta-reversed has not reversed these
+    functions yet (CCam offsets: m_fFOV +0xB4, m_fHorizontalAngle +0xBC):
+
+        Process_FollowPed_SA  0x522D40  on foot    k = 2.5 (0x8631B0 = -2.5),
+                                                   FOV/80 via 0x85A5C4 = 0.0125,
+                                                   FOV settles at 70 (0x428C0000)
+        Process_AimWeapon     0x521500  aiming     k = 2.5, FOV 70; AK/M4 use
+                                                   0x8CC4B4 = 50, country rifle
+                                                   uses 0x8CC4B8 = 35
+        Process_M16_1stPerson 0x5105C0  scopes     k = 3.0 (0x859024), FOV
+                                                   follows the zoom
+        Process_FollowCar_SA  0x5245B0  vehicles   k = 2.0 (0x858B18), then
+                                                   smoothed and auto-centred,
+                                                   so no cm/360 is shown for it
+
+    At the defaults (0.0025, FOV 70) that is 0.3133 degrees per count: main
+    1.00 is 3.65 cm/360 at 800 DPI. CS2 turns 0.022 degrees per count per
+    unit of sensitivity (m_yaw), which gives the CS2 conversion.
+
+    /sens measure checks the formula in the real game: it counts raw mouse
+    counts against the camera's own angle across a full turn.
 
     Config lives in config/sens/.
 ]]
@@ -28,7 +67,7 @@ script_url("https://akacross.net/")
 local thisScriptRef = thisScript()
 local scriptName    = thisScriptRef.name
 local scriptVersion = tostring(thisScriptRef.version or '')
-if scriptVersion == '' then scriptVersion = '0.4.1' end
+if scriptVersion == '' then scriptVersion = '0.5.0' end
 local shortName     = "sensitivity"
 
 local terminating = false
@@ -96,43 +135,80 @@ end
 local C = chatM.colors
 local CLR_GREY, CLR_GREEN, CLR_YELLOW, CLR_RED, CLR_BLUE =
     C.grey, C.green, C.yellow, C.red, C.blue
-local say, log = chatM.helpers(scriptName, shortName)
+local say, log, L = chatM.helpers(scriptName, shortName) -- log/L: logs\akacross.log
 
 -- ---------------------------------------------------------------------------
 -- Weapons / ranges
 -- ---------------------------------------------------------------------------
 --[[
-    Per-gun rows replace Aiming for that gun only. Unticked = use Aiming.
+    One multiplier per gun, on top of ADS. fov is the aim camera's FOV for
+    that gun (Process_AimWeapon); the game already turns slower on a narrower
+    FOV, which the cm/360 readout includes. The sniper aims through the scope
+    camera, whose FOV follows the zoom, so it has no fixed cm/360.
 ]]
-local WEAPONS = {
-    {key = 'sniper',  name = 'Sniper Rifle', row = '3  Sniper Rifle', hint = 'Country rifle and sniper rifle. Hold 3 + arrows to adjust.'},
-    {key = 'deagle',  name = 'Desert Eagle', row = '4  Desert Eagle', hint = 'Desert Eagle only. Hold 4 + arrows to adjust.'},
-    {key = 'shotgun', name = 'Shotgun',      row = '5  Shotgun',      hint = 'Pump and combat shotgun. Not sawed-off. Hold 5 + arrows to adjust.'},
-    {key = 'ar',      name = 'AK / M4',      row = '6  AK / M4',      hint = 'AK-47 and M4. Hold 6 + arrows to adjust.'},
-    {key = 'smg',     name = 'SMG',          row = '7  SMG',          hint = 'Micro Uzi, MP5, Tec-9. Hold 7 + arrows to adjust.'},
-    {key = 'sawn',    name = 'Sawed-Off',    row = '8  Sawed-Off',    hint = 'Sawed-off shotgun. Hold 8 + arrows to adjust.'},
+local WEAPON_CLASSES = {
+    {name = 'Pistols', weapons = {
+        {key = 'pistol',   id = 22, name = '9mm Pistol'},
+        {key = 'silenced', id = 23, name = 'Silenced 9mm'},
+        {key = 'deagle',   id = 24, name = 'Desert Eagle'},
+    }},
+    {name = 'Shotguns', weapons = {
+        {key = 'shotgun',  id = 25, name = 'Shotgun'},
+        {key = 'sawn',     id = 26, name = 'Sawn-off'},
+        {key = 'spas',     id = 27, name = 'Combat Shotgun'},
+    }},
+    {name = 'SMGs', weapons = {
+        {key = 'uzi',      id = 28, name = 'Micro Uzi'},
+        {key = 'mp5',      id = 29, name = 'MP5'},
+        {key = 'tec9',     id = 32, name = 'Tec-9'},
+    }},
+    {name = 'Assault rifles', weapons = {
+        {key = 'ak',       id = 30, name = 'AK-47', fov = 50},
+        {key = 'm4',       id = 31, name = 'M4',    fov = 50},
+    }},
+    {name = 'Rifles', weapons = {
+        {key = 'rifle',    id = 33, name = 'Country Rifle', fov = 35},
+        {key = 'sniper',   id = 34, name = 'Sniper Rifle',  scope = true},
+    }},
 }
 
-local WEAPON_GROUP = {
-    [33] = 'sniper', [34] = 'sniper',
-    [24] = 'deagle',
-    [25] = 'shotgun', [27] = 'shotgun',
-    [30] = 'ar',     [31] = 'ar',
-    [28] = 'smg',    [29] = 'smg', [32] = 'smg',
-    [26] = 'sawn',
+local WEAPONS, WEAPON_BY_ID, WEAPON_BY_KEY = {}, {}, {}
+for _, class in ipairs(WEAPON_CLASSES) do
+    for _, wep in ipairs(class.weapons) do
+        wep.class = class
+        wep.fov = wep.fov or 70
+        WEAPONS[#WEAPONS + 1] = wep
+        WEAPON_BY_ID[wep.id] = wep
+        WEAPON_BY_KEY[wep.key] = wep
+    end
+end
+
+-- 0.4.x per-gun groups, and the guns each one covered.
+local LEGACY_GROUPS = {
+    sniper  = {'rifle', 'sniper'},
+    deagle  = {'deagle'},
+    shotgun = {'shotgun', 'spas'},
+    ar      = {'ak', 'm4'},
+    smg     = {'uzi', 'mp5', 'tec9'},
+    sawn    = {'sawn'},
 }
+local LEGACY_ORDER = {'sniper', 'deagle', 'shotgun', 'ar', 'smg', 'sawn'}
 
 local ADS_CAM = {}
 for _, m in ipairs({5, 7, 8, 34, 39, 40, 41, 42, 45, 46, 49, 51, 52, 53, 55, 65}) do
     ADS_CAM[m] = true
 end
 
-local SENS_MIN, SENS_MAX = 0.01, 8.00
-local ZOOM_MIN, ZOOM_MAX = 0.01, 3.00
-local APPLIED_MIN, APPLIED_MAX = 0.01, 8.00
-local STEP_MIN, STEP_MAX = 0.001, 0.25
+-- Slider track ranges are what a drag covers; typed values may go to the hard
+-- range, and the slider leaves an out-of-track value alone until it is dragged.
+local MAIN_SLIDER_MIN,  MAIN_SLIDER_MAX  = 0.01, 2.00
+local RATIO_SLIDER_MIN, RATIO_SLIDER_MAX   = 0.10, 2.00
+local MAIN_MIN,  MAIN_MAX  = 0.001, 10.00
+local RATIO_MIN, RATIO_MAX = 0.01,  10.00
+local APPLIED_MIN, APPLIED_MAX = 0.0001, 100.0
+local DRAG_STEP, FINE_STEP = 0.01, 0.001
 local UI_SCALE_MIN, UI_SCALE_MAX = 0.5, 2.0
-local DPI_MIN, DPI_MAX = 100, 6400
+local DPI_MIN, DPI_MAX, DPI_DEFAULT = 50, 32000, 800
 
 local function clampRange(v, lo, hi, fallback)
     if type(v) ~= 'number' or v ~= v then return fallback or lo end
@@ -141,31 +217,65 @@ local function clampRange(v, lo, hi, fallback)
     return v
 end
 
-local function clampSens(v) return clampRange(v, SENS_MIN, SENS_MAX, 1.0) end
-local function clampZoom(v) return clampRange(v, ZOOM_MIN, ZOOM_MAX, 1.0) end
+local function roundTo(v, step)
+    return math.floor(v / step + 0.5) * step
+end
+
+local function clampMain(v) return clampRange(v, MAIN_MIN, MAIN_MAX, 1.0) end
+local function clampRatio(v) return clampRange(v, RATIO_MIN, RATIO_MAX, 1.0) end
 local function clampApplied(v) return clampRange(v, APPLIED_MIN, APPLIED_MAX, 1.0) end
-local function clampStep(v) return clampRange(v, STEP_MIN, STEP_MAX, 0.01) end
 local function clampUiScale(v) return clampRange(v, UI_SCALE_MIN, UI_SCALE_MAX, 1.0) end
 local function clampDpi(v)
-    v = math.floor((tonumber(v) or 800) + 0.5)
-    return clampRange(v, DPI_MIN, DPI_MAX, 800)
+    v = math.floor((tonumber(v) or DPI_DEFAULT) + 0.5)
+    return clampRange(v, DPI_MIN, DPI_MAX, DPI_DEFAULT)
 end
 
-local function snapToStep(v, step)
-    if not step or step <= 0 then return v end
-    return math.floor(v / step + 0.5 + 1e-9) * step
-end
+-- ---------------------------------------------------------------------------
+-- Camera math
+-- ---------------------------------------------------------------------------
+local RAD2DEG = 180 / math.pi
+local ACCEL_DEFAULT = 0.0025         -- CMenuManager default, MenuManager.cpp
+local K_ON_FOOT, K_AIM = 2.5, 2.5    -- FollowPed_SA / AimWeapon, see header
+local FOV_ON_FOOT, FOV_AIM = 70, 70
+local CS2_YAW = 0.022                -- CS2 degrees per count per 1.0 sens
+local CM_PER_IN = 2.54
 
-local function stepDecimals(step)
-    if step < 0.0015 then return 4 end
-    if step < 0.015 then return 3 end
-    return 2
-end
-
-local function weaponByKey(key)
-    for i = 1, #WEAPONS do
-        if WEAPONS[i].key == key then return WEAPONS[i], i end
+--- The Options menu Mouse Sensitivity. Anything outside what the menu can
+--- produce (a zeroed mock, a stray write) reads as the vanilla default.
+local function menuAccel()
+    local ok, h = pcall(pad.getMouseSensitivity)
+    if ok and type(h) == 'number' and h >= 1 / 6400 and h <= 1 / 100 then
+        return h, true
     end
+    return ACCEL_DEFAULT, false
+end
+
+local function degPerCount(mul, k, fov)
+    return mul * k * (fov / 80) * menuAccel() * RAD2DEG
+end
+
+local function countsPer360(mul, k, fov)
+    local d = degPerCount(mul, k, fov)
+    if d <= 0 then return nil end
+    return 360 / d
+end
+
+local function inPer360(mul, dpi, k, fov)
+    local counts = countsPer360(mul, k, fov)
+    return counts and counts / dpi or nil
+end
+
+local function cs2Equivalent(mul)
+    return degPerCount(mul, K_ON_FOOT, FOV_ON_FOOT) / CS2_YAW
+end
+
+local function mainFromCs2(cs2)
+    return clampMain(cs2 * CS2_YAW / degPerCount(1, K_ON_FOOT, FOV_ON_FOOT))
+end
+
+local function mainFromCm(cm, dpi)
+    local counts = cm / CM_PER_IN * dpi
+    return clampMain((360 / counts) / degPerCount(1, K_ON_FOOT, FOV_ON_FOOT))
 end
 
 -- ---------------------------------------------------------------------------
@@ -173,31 +283,19 @@ end
 -- ---------------------------------------------------------------------------
 Settings = {
     Enable  = ffi.new('bool[1]', true),
-    step    = ffi.new('float[1]', 0.01),
     uiScale = ffi.new('float[1]', 1.0),
-    dpi     = ffi.new('int[1]', 800),
-    schema  = ffi.new('int[1]', 4),
+    dpi     = ffi.new('int[1]', DPI_DEFAULT),
+    schema  = ffi.new('int[1]', 5),
 }
 
-Multipliers = {
-    global  = ffi.new('float[1]', 1.00), -- Normal look
-    zoom    = ffi.new('float[1]', 1.00), -- Aiming look (absolute, not a ratio)
-    sniper  = ffi.new('float[1]', 1.00),
-    deagle  = ffi.new('float[1]', 1.00),
-    shotgun = ffi.new('float[1]', 1.00),
-    ar      = ffi.new('float[1]', 1.00),
-    smg     = ffi.new('float[1]', 1.00),
-    sawn    = ffi.new('float[1]', 1.00),
+Look = {
+    main    = ffi.new('float[1]', 1.00),
+    ads     = ffi.new('float[1]', 1.00),
+    vehicle = ffi.new('float[1]', 1.00),
 }
 
-Overrides = {
-    sniper  = ffi.new('bool[1]', false),
-    deagle  = ffi.new('bool[1]', false),
-    shotgun = ffi.new('bool[1]', false),
-    ar      = ffi.new('bool[1]', false),
-    smg     = ffi.new('bool[1]', false),
-    sawn    = ffi.new('bool[1]', false),
-}
+Weapons = {}
+for _, wep in ipairs(WEAPONS) do Weapons[wep.key] = ffi.new('float[1]', 1.00) end
 
 Keybinds = {
     Menu = {Toggle = ffi.new('bool[1]', true), Keys = {VK_F6}, Types = {'KeyPressed'}},
@@ -258,104 +356,121 @@ end
 
 local cfg = configM.open('sens')
 cfg:register('settings', Settings)
-cfg:register('multipliers', Multipliers)
-cfg:register('overrides', Overrides)
+cfg:register('look', Look)
+cfg:register('weapons', Weapons)
 cfg:register('keybinds', Keybinds, {clear = hotkeysM.clearSaved})
 if hasUI then cfg:register('windows', Windows) end
 
-local hadJson = fileReadable(cfg.dir .. 'settings.json')
-    or fileReadable(cfg.dir .. 'multipliers.json')
+-- Read before load(): cjc writes a missing file from the defaults.
+local hadLook = fileReadable(cfg.dir .. 'look.json')
 local settingsRaw = readFile(cfg.dir .. 'settings.json') or ''
 local fileHasSchema = settingsRaw:find('"schema"', 1, true) ~= nil
-local fileHasSpan = settingsRaw:find('"span"', 1, true) ~= nil
 
 cfg:load()
 
 if hasUI then Windows.states.Settings[0] = false end
 
-local function enableAllOverrides()
-    for i = 1, #WEAPONS do Overrides[WEAPONS[i].key][0] = true end
-end
+local migratedFrom
+do
+    --[[
+        0.4.x and older, as absolute speeds: {global, zoom, groups = {key = v}}.
+        groups only holds the per-gun rows that were ticked. schema 2 stored CS2
+        ratios (felt ADS = Normal x Zoom), schema 1 / no schema and 3-4 stored the
+        felt speed. The ini predates both and ticked every gun.
+    ]]
+    local function readLegacyJson()
+        if not fileReadable(cfg.dir .. 'multipliers.json') then return nil end
+        local legacy = configM.open('sens')
+        local mul = {global = ffi.new('float[1]', 1.0), zoom = ffi.new('float[1]', 1.0)}
+        local ticked = {}
+        for _, key in ipairs(LEGACY_ORDER) do
+            mul[key] = ffi.new('float[1]', 1.0)
+            ticked[key] = ffi.new('bool[1]', false)
+        end
+        legacy:register('multipliers', mul)
+        legacy:register('overrides', ticked)
+        legacy:load('multipliers')
+        if fileReadable(cfg.dir .. 'overrides.json') then legacy:load('overrides') end
 
-local function migrateIni()
-    local ok, inicfg = pcall(require, 'inicfg')
-    if not ok or type(inicfg) ~= 'table' or type(inicfg.load) ~= 'function' then
-        return false
+        local schema = fileHasSchema and Settings.schema[0] or 1
+        local hip = mul.global[0]
+        local felt = schema == 2 and function(v) return hip * v end or function(v) return v end
+        local out = {global = hip, zoom = felt(mul.zoom[0]), groups = {}}
+        for _, key in ipairs(LEGACY_ORDER) do
+            if ticked[key][0] then out.groups[key] = felt(mul[key][0]) end
+        end
+        return out, ('multipliers.json, schema %d'):format(schema)
     end
-    local c = inicfg.load(nil, 'sens')
-    if type(c) ~= 'table' or type(c.main) ~= 'table' then return false end
-    local m = c.main
-    local function num(v, fallback)
-        v = tonumber(v)
-        return v or fallback
+
+    local function readLegacyIni()
+        local ok, inicfg = pcall(require, 'inicfg')
+        if not ok or type(inicfg) ~= 'table' or type(inicfg.load) ~= 'function' then
+            return nil
+        end
+        local c = inicfg.load(nil, 'sens')
+        if type(c) ~= 'table' or type(c.main) ~= 'table' then return nil end
+        local m = c.main
+        local function num(v, fallback) return tonumber(v) or fallback end
+        -- 1.5 had no "aiming"; sniper was the usual ADS.
+        local out = {global = num(m.global, 1.0), zoom = num(m.sniper, 0.5), groups = {}}
+        for _, key in ipairs(LEGACY_ORDER) do out.groups[key] = num(m[key], 0.5) end
+        return out, 'sens.ini'
     end
-    Multipliers.global[0]  = clampSens(num(m.global,  1.00))
-    Multipliers.zoom[0]    = clampZoom(num(m.sniper,  0.50)) -- 1.5 had no "aiming"; sniper is the usual ADS
-    Multipliers.sniper[0]  = clampZoom(num(m.sniper,  0.50))
-    Multipliers.deagle[0]  = clampZoom(num(m.deagle,  0.50))
-    Multipliers.shotgun[0] = clampZoom(num(m.shotgun, 0.50))
-    Multipliers.ar[0]      = clampZoom(num(m.ar,      0.50))
-    Multipliers.smg[0]     = clampZoom(num(m.smg,     0.50))
-    Multipliers.sawn[0]    = clampZoom(num(m.sawn,    0.50))
-    Settings.step[0]       = clampStep(num(m.step, 0.01))
-    enableAllOverrides()
-    Settings.schema[0] = 4
-    log("migrated config/sens.ini")
-    return true
-end
 
---[[
-    schema 2 stored CS2 ratios (felt ADS = Normal x Zoom). schema 3 stores
-    the felt speed itself. Multiply through so what you had is what you keep.
-    schema 1 / no schema was already absolute.
-]]
-local function relativeToFelt()
-    local hip = clampSens(Multipliers.global[0])
-    Multipliers.global[0] = hip
-    Multipliers.zoom[0] = clampZoom(hip * Multipliers.zoom[0])
-    for i = 1, #WEAPONS do
-        local key = WEAPONS[i].key
-        Multipliers[key][0] = clampZoom(hip * Multipliers[key][0])
+    --- Absolute speeds -> ratios, so every speed felt before is felt after.
+    local function applyLegacy(src)
+        local main = clampMain(src.global)
+        local zoom = (type(src.zoom) == 'number' and src.zoom > 0) and src.zoom or main
+        Look.main[0] = main
+        Look.ads[0] = clampRatio(zoom / main)
+        Look.vehicle[0] = 1.0 -- vehicles used Normal
+        for _, legacyKey in ipairs(LEGACY_ORDER) do
+            local v = src.groups[legacyKey]
+            for _, key in ipairs(LEGACY_GROUPS[legacyKey]) do
+                Weapons[key][0] = v and clampRatio(v / zoom) or 1.0
+            end
+        end
     end
-end
 
-Settings.span = nil
-
-if not hadJson and migrateIni() then
-    cfg:save()
-elseif hadJson then
-    local changed = fileHasSpan or not fileHasSchema or Settings.schema[0] < 4
-    if fileHasSchema and Settings.schema[0] == 2 then
-        relativeToFelt()
-        log("converted CS2 ratios to independent Normal / Aiming speeds")
-        changed = true
+    if not hadLook then
+        local src, from = readLegacyJson()
+        if not src then src, from = readLegacyIni() end
+        if src then
+            applyLegacy(src)
+            migratedFrom = from
+            log(("migrated %s to main %.3f, ADS x%.3f"):format(from, Look.main[0], Look.ads[0]))
+        end
     end
-    if not fileHasSchema or Settings.schema[0] < 4 then Settings.schema[0] = 4 end
-    if changed then cfg:save() end
-end
 
-local configSanitized = false
-local function sanitize(cdata, value)
-    if cdata[0] == value then return end
-    cdata[0] = value
-    configSanitized = true
-end
+    -- Keys 0.4.x kept in settings.json; the merge re-creates unknown keys.
+    local droppedKeys = Settings.step ~= nil or Settings.span ~= nil
+    Settings.step, Settings.span = nil, nil
 
-sanitize(Multipliers.global, clampSens(Multipliers.global[0]))
-sanitize(Multipliers.zoom, clampZoom(Multipliers.zoom[0]))
-sanitize(Settings.step, clampStep(Settings.step[0]))
-sanitize(Settings.uiScale, clampUiScale(Settings.uiScale[0]))
-sanitize(Settings.dpi, clampDpi(Settings.dpi[0]))
-for i = 1, #WEAPONS do
-    local value = Multipliers[WEAPONS[i].key]
-    sanitize(value, clampZoom(value[0]))
+    local configSanitized = migratedFrom ~= nil or droppedKeys
+        or not fileHasSchema or Settings.schema[0] ~= 5
+    Settings.schema[0] = 5
+
+    local function sanitize(cdata, value)
+        if cdata[0] == value then return end
+        cdata[0] = value
+        configSanitized = true
+    end
+
+    sanitize(Look.main, clampMain(Look.main[0]))
+    sanitize(Look.ads, clampRatio(Look.ads[0]))
+    sanitize(Look.vehicle, clampRatio(Look.vehicle[0]))
+    sanitize(Settings.uiScale, clampUiScale(Settings.uiScale[0]))
+    sanitize(Settings.dpi, clampDpi(Settings.dpi[0]))
+    for _, wep in ipairs(WEAPONS) do
+        sanitize(Weapons[wep.key], clampRatio(Weapons[wep.key][0]))
+    end
+    if configSanitized then cfg:save() end
 end
-if configSanitized then cfg:save() end
 
 if hotkeysM.noneBound(Keybinds) then
     restoreDefaultKeybinds()
     cfg:save('keybinds')
-    log("every keybind was empty on load; shipped chords restored")
+    L.warn("every keybind was empty on load; shipped chords restored")
 end
 
 local cfgDirty = 0
@@ -428,79 +543,103 @@ end
 -- ---------------------------------------------------------------------------
 -- Camera / weapon / aiming
 -- ---------------------------------------------------------------------------
+-- TheCamera is 0xB6F028; m_nActiveCam +0x59, m_aCams[3] +0x174, CCam 0x238.
 local CAM_ACTIVE = 0xB6F081
-local CAM_MODE_0 = 0xB6F1A8
+local CAM_BASE   = 0xB6F19C
 local CAM_STRIDE = 0x238
-local CAM_MIRROR = 0x8CC388
+local CAM_MODE   = 0x0C  -- CCam::m_nMode, int16
+local CAM_FOV    = 0xB4  -- CCam::m_fFOV
+local CAM_YAW    = 0xBC  -- CCam::m_fHorizontalAngle
+local CAM_MIRROR = 0x8CC388 -- gCameraMode
 local MAX_CAMS   = 3
 
-local function readCameraMode()
+local function activeCam()
     local index = ffi.cast('uint8_t*', CAM_ACTIVE)[0]
-    if index < MAX_CAMS then
-        return ffi.cast('int16_t*', CAM_MODE_0 + index * CAM_STRIDE)[0]
-    end
+    if index < MAX_CAMS then return CAM_BASE + index * CAM_STRIDE end
+end
+
+local function readCameraMode()
+    local cam = activeCam()
+    if cam then return ffi.cast('int16_t*', cam + CAM_MODE)[0] end
     return ffi.cast('int32_t*', CAM_MIRROR)[0]
 end
 
 local function cameraMode()
-    if MOONDEV then return nil end
     local ok, value = pcall(readCameraMode)
     if not ok or type(value) ~= 'number' or value < 0 then return nil end
     return value
 end
 
+--- Active camera's yaw (radians) and FOV, or nil.
+local function cameraYawFov()
+    local ok, yaw, fov = pcall(function()
+        local cam = activeCam()
+        if not cam then return nil end
+        return ffi.cast('float*', cam + CAM_YAW)[0], ffi.cast('float*', cam + CAM_FOV)[0]
+    end)
+    if ok then return yaw, fov end
+end
+
+local function playerExists()
+    return type(doesCharExist) == 'function' and doesCharExist(PLAYER_PED)
+end
+
 local function heldWeapon()
-    if MOONDEV then return 0 end
-    if type(doesCharExist) ~= 'function' or not doesCharExist(PLAYER_PED) then
-        return 0
-    end
+    if not playerExists() then return 0 end
     local ok, weapon = pcall(getCurrentCharWeapon, PLAYER_PED)
     return (ok and weapon) or 0
 end
 
-local function isAiming()
+local function inVehicle()
+    if not playerExists() or type(isCharInAnyCar) ~= 'function' then return false end
+    local ok, inCar = pcall(isCharInAnyCar, PLAYER_PED)
+    return ok and inCar and true or false
+end
+
+--[[
+    An aim camera always counts. Holding RMB counts only on foot: in a car
+    RMB is not an aim, and drive-by aiming has its own camera (55).
+]]
+local function isAiming(car)
     local mode = cameraMode()
     if mode and ADS_CAM[mode] then return true end
+    if car then return false end
     local ok, mouse = pcall(pad.getMouse)
     return ok and mouse ~= nil and mouse.rmb ~= 0
 end
 
 --[[
-    liveId is which row the menu should mark:
-      'hip'   walking
-      'zoom'  aiming, no per-gun row for this weapon
-      key     aiming with that gun's row ticked
+    kind is which row the menu marks: 'main', 'vehicle' or 'ads'. wep is the
+    held gun's WEAPONS entry while aiming it, else nil.
 ]]
 local liveState = {}
 local function liveInfo()
     local info = liveState
-    local hip = Multipliers.global[0]
-    local ads = isAiming()
+    local car = inVehicle()
+    local ads = isAiming(car)
     local gun = heldWeapon()
-    local key = WEAPON_GROUP[gun]
-    local usingOverride = ads and key ~= nil and Overrides[key][0] == true
-    local aim = usingOverride and Multipliers[key][0] or Multipliers.zoom[0]
-    local mul = ads and aim or hip
+    local wep = ads and WEAPON_BY_ID[gun] or nil
+    local main = Look.main[0]
+    local mul
+    if ads then
+        mul = main * Look.ads[0] * (wep and Weapons[wep.key][0] or 1)
+        info.kind = 'ads'
+    elseif car then
+        mul = main * Look.vehicle[0]
+        info.kind = 'vehicle'
+    else
+        mul = main
+        info.kind = 'main'
+    end
     if not Settings.Enable[0] then mul = 1 end
-    info.hip = hip
-    info.zoom = aim
     info.mul = clampApplied(mul)
-    info.ads = ads
     info.gun = gun
-    info.key = key
-    info.usingOverride = usingOverride
-    info.liveId = ads and (usingOverride and key or 'zoom') or 'hip'
+    info.wep = wep
     return info
 end
 
 local function liveMul()
-    local mul = Multipliers.global[0]
-    if isAiming() then
-        local key = WEAPON_GROUP[heldWeapon()]
-        mul = key and Overrides[key][0] and Multipliers[key][0] or Multipliers.zoom[0]
-    end
-    if not Settings.Enable[0] then mul = 1 end
-    return clampApplied(mul)
+    return liveInfo().mul
 end
 
 local scaleDelta = pad.scaleMouseDelta
@@ -520,23 +659,101 @@ local function applyMouse()
 end
 
 -- ---------------------------------------------------------------------------
--- Number-key adjuster (hold 1-8 + left/right)
+-- /sens measure - counts per 360 in the real game
 -- ---------------------------------------------------------------------------
--- 1 = Normal, 2 = Aiming, 3-8 = per-gun (ticks the row on).
-local ADJUST = {
-    {vk = VK_1, kind = 'hip'},
-    {vk = VK_2, kind = 'aim'},
-    {vk = VK_3, kind = 'weapon', key = 'sniper'},
-    {vk = VK_4, kind = 'weapon', key = 'deagle'},
-    {vk = VK_5, kind = 'weapon', key = 'shotgun'},
-    {vk = VK_6, kind = 'weapon', key = 'ar'},
-    {vk = VK_7, kind = 'weapon', key = 'smg'},
-    {vk = VK_8, kind = 'weapon', key = 'sawn'},
-}
+--[[
+    Raw counts come from CPad::TempMouseControllerState, this frame's
+    DirectInput read before anything (this script included) scaled it. Yaw is
+    the active camera's m_fHorizontalAngle, unwrapped. The camera processes
+    after scripts, so yaw lags the counts by one frame; the run only ends
+    after the mouse has been still, by which time the two agree.
+]]
+local startMeasure, pollMeasure
+do
+    local MEASURE_IDLE = 0.6
+    local MEASURE_TIMEOUT = 60
+    local measure
 
-local lastAdj = 0
-local ADJ_EVERY = 0.08
+    local function wrapPi(a)
+        while a > math.pi do a = a - 2 * math.pi end
+        while a < -math.pi do a = a + 2 * math.pi end
+        return a
+    end
 
+    local function predictFor(mode, fov, mul)
+        if mode ~= 4 and mode ~= 53 then return nil end
+        return countsPer360(mul, 2.5, fov)
+    end
+
+    local function stopMeasure(reason, color)
+        measure = nil
+        if reason then say(reason, color or CLR_YELLOW) end
+    end
+
+    function startMeasure()
+        if measure then return stopMeasure("Measurement cancelled.") end
+        local yaw, fov = cameraYawFov()
+        local mode = cameraMode()
+        if not yaw or not mode then
+            return say("No active camera to measure.", CLR_RED)
+        end
+        measure = {
+            counts = 0, yaw = 0, prevYaw = yaw, mode = mode, fov = fov,
+            mul = liveMul(), started = os.clock(), lastMove = os.clock(),
+        }
+        say("Measuring. Stand still and turn the mouse one way for at least one full circle, then stop.", CLR_BLUE)
+        say("Run /sens measure again to cancel.", CLR_GREY)
+    end
+
+    local function finishMeasure()
+        local m = measure
+        measure = nil
+        local turns = math.abs(m.yaw) / (2 * math.pi)
+        local counts = math.abs(m.counts) / turns
+        local dpi = Settings.dpi[0]
+        say(("Measured %.0f counts per 360 over %.2f turns: %.2f cm / %.2f in at %d DPI (camera mode %d, FOV %.1f, x%.3f).")
+            :format(counts, turns, counts / dpi * CM_PER_IN, counts / dpi, dpi, m.mode, m.fov, m.mul), CLR_GREEN)
+        local predicted = predictFor(m.mode, m.fov, m.mul)
+        if predicted then
+            say(("Formula predicts %.0f counts (%.2f cm): %+.1f%% off.")
+                :format(predicted, predicted / dpi * CM_PER_IN, (counts / predicted - 1) * 100), CLR_BLUE)
+        else
+            say("No prediction for this camera mode; measure on foot (4) or while aiming (53).", CLR_GREY)
+        end
+        log(("measure: mode %d fov %.2f mul %.4f accel %.6f counts/360 %.1f predicted %s")
+            :format(m.mode, m.fov, m.mul, (menuAccel()), counts, tostring(predicted)))
+    end
+
+    function pollMeasure(now)
+        local m = measure
+        if not m then return end
+        local yaw, fov = cameraYawFov()
+        local mode = cameraMode()
+        if not yaw or mode ~= m.mode then
+            return stopMeasure("Measurement stopped: the camera changed. Start again and keep the same view.")
+        end
+        if math.abs(liveMul() - m.mul) > 1e-6 then
+            return stopMeasure("Measurement stopped: the sensitivity in use changed.")
+        end
+        local ok, temp = pcall(pad.getMouseTemp)
+        local dx = ok and temp and temp.x or 0
+        m.counts = m.counts + dx
+        m.yaw = m.yaw + wrapPi(yaw - m.prevYaw)
+        m.prevYaw = yaw
+        m.fov = fov
+        if dx ~= 0 then m.lastMove = now end
+        if math.abs(m.yaw) >= 2 * math.pi and m.counts ~= 0 and now - m.lastMove >= MEASURE_IDLE then
+            return finishMeasure()
+        end
+        if now - m.started > MEASURE_TIMEOUT then
+            stopMeasure("Measurement timed out before a full circle.")
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Number-key adjuster (hold 1-4 + left/right)
+-- ---------------------------------------------------------------------------
 local function inputBusy()
     if type(checkChatDialogScoreboardConsolePause) == 'function' then
         return not checkChatDialogScoreboardConsolePause(true, true, true, true, true)
@@ -548,43 +765,55 @@ local function inputBusy()
     return false
 end
 
-local function showAdjust(kind, key)
-    if kind == 'hip' then
-        printStringNow(string.format("sensitivity  Normal  %.2f", Multipliers.global[0]), 900)
-    elseif kind == 'aim' then
-        printStringNow(string.format("sensitivity  Aiming  %.2f", Multipliers.zoom[0]), 900)
-    else
-        local wep = weaponByKey(key)
-        printStringNow(string.format("sensitivity  %s  %.2f", wep and wep.name or key, Multipliers[key][0]), 900)
-    end
-end
+local pollAdjust
+do
+    -- 1 = main, 2 = ADS, 3 = vehicle, 4 = the gun in your hands. Shift is finer.
+    local ADJUST = {
+        {vk = VK_1, kind = 'main'},
+        {vk = VK_2, kind = 'ads'},
+        {vk = VK_3, kind = 'vehicle'},
+        {vk = VK_4, kind = 'weapon'},
+    }
 
-local function bump(kind, key, dir)
-    local step = clampStep(Settings.step[0])
-    if kind == 'hip' then
-        Multipliers.global[0] = clampSens(Multipliers.global[0] + dir * step)
-    elseif kind == 'aim' then
-        Multipliers.zoom[0] = clampZoom(Multipliers.zoom[0] + dir * step)
-    else
-        Overrides[key][0] = true
-        Multipliers[key][0] = clampZoom(Multipliers[key][0] + dir * step)
-    end
-    markDirty()
-    showAdjust(kind, key)
-end
+    local lastAdj = 0
+    local ADJ_EVERY = 0.08
 
-local function pollAdjust(now)
-    if now - lastAdj <= ADJ_EVERY then return end
-    local right = isKeyDown(VK_RIGHT)
-    local left  = isKeyDown(VK_LEFT)
-    if not (right or left) or (right and left) then return end
-    if inputBusy() then return end
-    for i = 1, #ADJUST do
-        local row = ADJUST[i]
-        if isKeyDown(row.vk) then
-            bump(row.kind, row.key, right and 1 or -1)
-            lastAdj = now
-            break
+
+    local function bump(kind, dir, step)
+        local cdata, label, clamp
+        if kind == 'main' then
+            cdata, label, clamp = Look.main, "main", clampMain
+        elseif kind == 'ads' then
+            cdata, label, clamp = Look.ads, "ADS x", clampRatio
+        elseif kind == 'vehicle' then
+            cdata, label, clamp = Look.vehicle, "vehicle x", clampRatio
+        else
+            local wep = WEAPON_BY_ID[heldWeapon()]
+            if not wep then
+                printStringNow("sensitivity  no multiplier for this weapon", 900)
+                return
+            end
+            cdata, label, clamp = Weapons[wep.key], wep.name .. " x", clampRatio
+        end
+        cdata[0] = clamp(roundTo(cdata[0] + dir * step, FINE_STEP))
+        markDirty()
+        printStringNow(string.format("sensitivity  %s  %.3f", label, cdata[0]), 900)
+    end
+
+    function pollAdjust(now)
+        if now - lastAdj <= ADJ_EVERY then return end
+        local right = isKeyDown(VK_RIGHT)
+        local left  = isKeyDown(VK_LEFT)
+        if not (right or left) or (right and left) then return end
+        if inputBusy() then return end
+        local step = isKeyDown(VK_SHIFT) and FINE_STEP or DRAG_STEP
+        for i = 1, #ADJUST do
+            local row = ADJUST[i]
+            if isKeyDown(row.vk) then
+                bump(row.kind, right and 1 or -1, step)
+                lastAdj = now
+                break
+            end
         end
     end
 end
@@ -594,13 +823,15 @@ end
 -- ---------------------------------------------------------------------------
 local function shareText()
     local lines = {
-        string.format("normal %.2f", Multipliers.global[0]),
-        string.format("aiming %.2f", Multipliers.zoom[0]),
+        string.format("main %.3f", Look.main[0]),
+        string.format("ads x%.3f", Look.ads[0]),
+        string.format("vehicle x%.3f", Look.vehicle[0]),
+        string.format("dpi %d", Settings.dpi[0]),
     }
-    for i = 1, #WEAPONS do
-        local key = WEAPONS[i].key
-        if Overrides[key][0] then
-            lines[#lines + 1] = string.format("%s %.2f", key, Multipliers[key][0])
+    for _, wep in ipairs(WEAPONS) do
+        local v = Weapons[wep.key][0]
+        if math.abs(v - 1) > 1e-4 then
+            lines[#lines + 1] = string.format("%s x%.3f", wep.key, v)
         end
     end
     return table.concat(lines, "\n")
@@ -613,7 +844,7 @@ local function copySettings()
         return true
     end
     say("Clipboard unavailable. Settings printed to the log.", CLR_YELLOW)
-    log("copy:\n" .. text)
+    print(("[%s] copy:\n%s"):format(shortName:upper(), text))
     return false
 end
 
@@ -656,63 +887,57 @@ local function toggleLook()
     setHoldCursor(not holdCursor[0])
 end
 
-local statusChat1, statusPlain1, statusLine2
-local statusEnabled, statusLiveId, statusMul, statusHip, statusZoom
-local function refreshStatus()
+local function sourceName(info)
+    if not Settings.Enable[0] then return "off" end
+    if info.kind == 'ads' then return info.wep and info.wep.name or "ADS" end
+    if info.kind == 'vehicle' then return "Vehicle" end
+    return "Main"
+end
+
+local function statusLines()
     local info = liveInfo()
     local enabled = Settings.Enable[0]
-    local zoom = Multipliers.zoom[0]
-    if statusEnabled == enabled and statusLiveId == info.liveId
-        and statusMul == info.mul and statusHip == info.hip and statusZoom == zoom then
-        return
-    end
-    statusEnabled = enabled
-    statusLiveId = info.liveId
-    statusMul = info.mul
-    statusHip = info.hip
-    statusZoom = zoom
-    local wep = info.key and weaponByKey(info.key)
-    local source
-    if not enabled then
-        source = "off"
-    elseif not info.ads then
-        source = "Normal"
-    elseif info.usingOverride then
-        source = wep and wep.name or info.key
-    else
-        source = "Aiming"
-    end
-    statusChat1 = ("v%s - %s, live %s %.2f"):format(
-        scriptVersion,
-        enabled and "{6BE86B}on{FFFFFF}" or "{E86B6B}off{FFFFFF}",
-        source, info.mul)
-    statusPlain1 = ("v%s - %s, live %s %.2f"):format(
-        scriptVersion, enabled and "on" or "off", source, info.mul)
-    statusLine2 = ("Normal %.2f  -  Aiming %.2f"):format(info.hip, zoom)
+    local dpi = Settings.dpi[0]
+    local main = Look.main[0]
+    local line1 = ("v%s - %s, live %s x%.3f"):format(scriptVersion,
+        enabled and "{6BE86B}on{FFFFFF}" or "{E86B6B}off{FFFFFF}", sourceName(info), info.mul)
+    local line2 = ("Main %.3f, ADS x%.3f, Vehicle x%.3f"):format(main, Look.ads[0], Look.vehicle[0])
+    local line3 = ("%d DPI: %.2f cm/360, eDPI %.0f, CS2 %.2f"):format(dpi,
+        inPer360(main, dpi, K_ON_FOOT, FOV_ON_FOOT) * CM_PER_IN, dpi * main, cs2Equivalent(main))
+    return line1, line2, line3
 end
 
 local function showStatus()
-    refreshStatus()
-    say(statusChat1, CLR_BLUE)
-    say(statusLine2, CLR_BLUE)
+    local a, b, c = statusLines()
+    say(a, CLR_BLUE)
+    say(b, CLR_BLUE)
+    say(c, CLR_BLUE)
 end
 
 local function showHelp()
-    say(("v%s - Normal look, and Aiming look. 1.00 is the game's own speed."):format(scriptVersion), CLR_BLUE)
+    say(("v%s - one main sensitivity, with ADS, vehicle and per-gun multipliers."):format(scriptVersion), CLR_BLUE)
     if hasUI then
         say("{6BB6E8}/sens{FFFFFF} - open settings")
     else
         say("{6BB6E8}/sens{FFFFFF} - print status (no settings window on this install)")
     end
     say("{6BB6E8}/sens on{FFFFFF} | {6BB6E8}/sens off{FFFFFF} - master switch")
-    say("{6BB6E8}/sens status{FFFFFF} - what is applied right now")
+    say("{6BB6E8}/sens status{FFFFFF} - what is applied right now, and cm/360")
+    say("{6BB6E8}/sens measure{FFFFFF} - measure a real 360 turn in game")
     say("{6BB6E8}/sens look{FFFFFF} - release the cursor to test (menu stays open)")
-    say("{6BB6E8}/sens copy{FFFFFF} | {6BB6E8}/sens help{FFFFFF}")
-    say("1 + arrows: Normal. 2 + arrows: Aiming. 3-8: per-gun. F6 menu. F7 test look.")
+    say("{6BB6E8}/sens copy{FFFFFF} | {6BB6E8}/sens log{FFFFFF} | {6BB6E8}/sens help{FFFFFF}")
+    say("Hold 1 main, 2 ADS, 3 vehicle, 4 held gun, + arrows (Shift finer). F6 menu. F7 test look.")
+end
+
+-- `/sens log [level|area]`: what reaches chat (akacross.log, through chat.helpers)
+local function logCommand(rest)
+    if not L.reply then say("Logging needs lib/akacross/log.lua.", CLR_YELLOW) return end
+    L.reply(rest, "/sens log", function(line) say(line) end)
 end
 
 local function dispatch(params)
     local sub = tostring(params or ""):match("^%s*(%S*)"):lower()
+    if sub == "log" then logCommand(tostring(params):match("^%s*%S+%s*(.-)%s*$")) return end
 
     if sub == "" then
         if hasUI then toggleMenu() else showStatus() end
@@ -728,6 +953,7 @@ local function dispatch(params)
         return
     end
     if sub == "status" then showStatus() return end
+    if sub == "measure" then startMeasure() return end
     if sub == "copy" then copySettings() return end
     if sub == "look" then
         if not hasUI then
@@ -759,7 +985,7 @@ local pollKeybinds = hotkeysM.poller(Keybinds, keyFunctions, {
         return not (ui.keybindsM and ui.keybindsM.isCapturing()) and not inputBusy()
     end,
     report = function(name, err)
-        log(("bind %s error: %s"):format(name, tostring(err)))
+        L.error("bind %s error: %s", name, tostring(err))
     end,
 })
 
@@ -774,7 +1000,7 @@ if hasUI then
     local notification = ui.notification
     local imguiF = ui.imguiF
 
-    local SETTINGS_DESIGN = {w = 640, h = 540}
+    local SETTINGS_DESIGN = {w = 640, h = 560}
 
     local ACCENT     = {0x3A / 255, 0xCF / 255, 0xDE / 255}
     local ACCENT_DIM = {0x1C / 255, 0x6E / 255, 0x78 / 255}
@@ -830,33 +1056,30 @@ if hasUI then
 
     -- style.card callbacks run every frame, so only rebuild their strings when
     -- the live state actually changes.
-    local cardTitle, cardRight, cardStatus = "LOOK SCALING ON", "Normal  1.00", "Walking camera uses Normal"
-    local cardEnabled, cardLiveId, cardMul, cardAds
+    local cardTitle, cardRight, cardStatus = "LOOK SCALING ON", "Main  1.000", "On foot: main sensitivity"
+    local cardEnabled, cardKind, cardMul, cardWep
     local function refreshCard()
         local info = liveInfo()
-        if cardEnabled == Settings.Enable[0] and cardLiveId == info.liveId
-            and cardMul == info.mul and cardAds == info.ads then return end
+        if cardEnabled == Settings.Enable[0] and cardKind == info.kind
+            and cardMul == info.mul and cardWep == info.wep then return end
         cardEnabled = Settings.Enable[0]
-        cardLiveId = info.liveId
+        cardKind = info.kind
         cardMul = info.mul
-        cardAds = info.ads
+        cardWep = info.wep
         if not Settings.Enable[0] then
             cardTitle = "LOOK SCALING OFF"
             cardRight = "Game speed"
             cardStatus = "Mouse look passes through unchanged"
-        elseif info.ads then
-            cardTitle = "LOOK SCALING ON"
-            cardRight = string.format("Aiming  %.2f", info.mul)
-            if info.usingOverride then
-                local wep = weaponByKey(info.key)
-                cardStatus = (wep and wep.name or "This gun") .. " override is live"
-            else
-                cardStatus = "Aiming camera uses the shared Aiming value"
-            end
+            return
+        end
+        cardTitle = "LOOK SCALING ON"
+        cardRight = string.format("Live  x%.3f", info.mul)
+        if info.kind == 'ads' then
+            cardStatus = info.wep and ("Aiming: main x ADS x " .. info.wep.name) or "Aiming: main x ADS"
+        elseif info.kind == 'vehicle' then
+            cardStatus = "In a vehicle: main x Vehicle"
         else
-            cardTitle = "LOOK SCALING ON"
-            cardRight = string.format("Normal  %.2f", info.mul)
-            cardStatus = "Walking camera uses Normal"
+            cardStatus = "On foot: main sensitivity"
         end
     end
 
@@ -871,170 +1094,290 @@ if hasUI then
 
     local LABEL_COL = styleM.LABEL_W
     local INPUT_W   = 72
-    local FLOAT_FORMATS = {[2] = '%.2f', [3] = '%.3f', [4] = '%.4f'}
-    local sliderState = {}
-    for _, id in ipairs({'hip', 'zoom', 'sniper', 'deagle', 'shotgun', 'ar', 'smg', 'sawn', 'step', 'dpi'}) do
-        sliderState[id] = {
-            sliderId = '##sl' .. id,
-            inputId = '##in' .. id,
-            active = false,
-            valid = false,
-        }
+    local rowState = {}
+
+    local function rowStateFor(id)
+        local st = rowState[id]
+        if not st then
+            st = {sliderId = '##sl' .. id, inputId = '##in' .. id, resetId = 'Reset##rs' .. id}
+            rowState[id] = st
+        end
+        return st
     end
 
-    local function valueRow(id, cdata, min, max, opts)
-        opts = opts or {}
-        local state = sliderState[id]
-        local live = opts.live
-        local suffix = opts.suffix
-        local integer = opts.integer
-        local windowed = (not integer) and opts.windowed ~= false
-        local step = clampStep(Settings.step[0])
-        local format = opts.format or FLOAT_FORMATS[stepDecimals(step)]
-        local inputW = scaleM.f(opts.inputW or INPUT_W)
-        local gap = scaleM.f(8)
-        local suffixW = suffix and scaleM.f(80) or 0
+    -- Wheel nudging owns the wheel while a row is hovered, so the body must not
+    -- also scroll. The flag lands one frame late, which is fine.
+    local wheelRowHovered, wheelRowHoveredPrev = false, false
 
-        -- Live is the LABEL, not the track.
-        if live then
+    --[[
+        [slider (track text)] [typed box] [Reset] [extra]
+
+        The track shows spec.track (a readout, not the value) and leaves the
+        value to the box beside it. Ctrl+click or double-click the track to
+        type: those clicks are taken before the slider sees them, and a
+        double-click undoes the jump its first click made.
+    ]]
+    local function valueRow(id, cdata, spec)
+        local st = rowStateFor(id)
+        local io = imgui.GetIO()
+        local gap = scaleM.f(6)
+        local inputW = scaleM.f(INPUT_W)
+        local resetW = imgui.CalcTextSize("Reset").x + imgui.GetStyle().FramePadding.x * 2
+        local extraW = spec.extraW or 0
+        local rest = imgui.GetContentRegionAvail().x
+        local sliderW = math.max(scaleM.f(80), rest - inputW - resetW - gap * 2 - (extraW > 0 and extraW + gap or 0))
+        local h = imgui.GetFrameHeight()
+        local changed = false
+
+        if spec.live then
             imgui.PushStyleColor(imgui.Col.SliderGrab, accentVec)
             imgui.PushStyleColor(imgui.Col.SliderGrabActive, accentVec)
         end
 
-        local rest = imgui.GetContentRegionAvail().x
-        local sliderW = math.max(scaleM.f(88), rest - inputW - gap - suffixW - (suffix and gap or 0))
-
-        -- Track covers + / - (step x 50) around the value, so a 0.01 step is
-        -- + / - 0.50 on the bar and pixels do not skip steps. Fine/Normal/Wide
-        -- only change the step; the window follows.
-        local slMin, slMax = min, max
-        if windowed then
-            if not state.valid or not state.active then
-                local span = step * 50
-                local value = cdata[0]
-                state.min = math.max(min, value - span)
-                state.max = math.min(max, value + span)
-                if state.max - state.min < step then
-                    state.max = math.min(max, state.min + step)
-                    state.min = math.max(min, state.max - step)
-                end
-                state.valid = true
+        local p = imgui.GetCursorScreenPos()
+        local overTrack = imgui.IsWindowHovered()
+            and imgui.IsMouseHoveringRect(p, imgui.ImVec2(p.x + sliderW, p.y + h))
+        -- Timed here rather than with IsMouseDoubleClicked, which never fired
+        -- for a second click on the track in testing.
+        local clicked = overTrack and imgui.IsMouseClicked(0)
+        local double = false
+        if clicked then
+            local t = imgui.GetTime()
+            double = st.lastClick ~= nil and t - st.lastClick <= io.MouseDoubleClickTime
+            st.lastClick = not double and t or nil
+        end
+        local ctrlClick = clicked and io.KeyCtrl
+        local intercepted = double or ctrlClick
+        if intercepted then
+            if double and st.preDrag then
+                cdata[0] = st.preDrag
+                changed = true
             end
-            slMin, slMax = state.min, state.max
-        end
-
-        local wheelTip = "Scroll to nudge. Hold Shift for finer steps."
-
-        imgui.PushItemWidth(sliderW)
-        local changed
-        if integer then
-            changed = imgui.SliderInt(state.sliderId, cdata, slMin, slMax, " ")
+            st.preDrag = nil
+            st.focus = true
+            imgui.Dummy(imgui.ImVec2(sliderW, h))
         else
-            changed = imgui.SliderFloat(state.sliderId, cdata, slMin, slMax, " ", opts.power or 1.0)
+            local before = cdata[0]
+            imgui.PushItemWidth(sliderW)
+            if imgui.SliderFloat(st.sliderId, cdata, spec.slMin, spec.slMax, spec.track or " ", 1.0) then
+                cdata[0] = roundTo(cdata[0], DRAG_STEP)
+                changed = true
+            end
+            if imgui.IsItemActivated() then st.preDrag = before end
+            imgui.PopItemWidth()
         end
-        state.active = windowed and imgui.IsItemActive() or false
-        local hoverSl = imgui.IsItemHovered()
-        if hoverSl then imguiF.CustomTooltip(wheelTip) end
-        imgui.PopItemWidth()
+        if spec.tooltip and overTrack then imguiF.CustomTooltip(spec.tooltip) end
+
         imgui.SameLine(0, gap)
         imgui.PushItemWidth(inputW)
-        if integer then
-            if imgui.InputInt(state.inputId, cdata, 0, 0) then changed = true end
-        else
-            if imgui.InputFloat(state.inputId, cdata, 0, 0, format) then changed = true end
+        -- Only on a frame that drew the real slider: 1.72 counts focusable
+        -- items, and the Dummy frame is one short, so the request would land
+        -- on the slider (and open its own text box) instead.
+        if st.focus and not intercepted then
+            imgui.SetKeyboardFocusHere(0)
+            st.focus = false
         end
-        local hoverIn = imgui.IsItemHovered()
-        if hoverIn then imguiF.CustomTooltip(wheelTip) end
+        if imgui.InputFloat(st.inputId, cdata, 0, 0, '%.3f', imgui.InputTextFlags.AutoSelectAll) then
+            changed = true
+        end
+        local overInput = imgui.IsItemHovered()
+        if overInput then imguiF.CustomTooltip("Type an exact value. Ctrl+click or double-click the slider to jump here.") end
+        if imgui.IsItemDeactivatedAfterEdit() then
+            cdata[0] = spec.clamp(roundTo(cdata[0], FINE_STEP))
+            changed = true
+        end
         imgui.PopItemWidth()
-        if live then imgui.PopStyleColor(2) end
+        if spec.live then imgui.PopStyleColor(2) end
 
-        if hoverSl or hoverIn then
-            local io = imgui.GetIO()
+        if overTrack or overInput then
+            wheelRowHovered = true
             local wheel = io.MouseWheel
             if wheel ~= 0 and wheel == wheel then
-                if integer then
-                    local delta = (io.KeyShift and 10 or 50) * wheel
-                    cdata[0] = math.floor(cdata[0] + delta + 0.5)
-                else
-                    local s = step
-                    if io.KeyShift then s = s * 0.1 end
-                    cdata[0] = cdata[0] + wheel * s
-                end
-                changed = true
+                cdata[0] = roundTo(cdata[0] + wheel * (io.KeyShift and FINE_STEP or DRAG_STEP), FINE_STEP)
                 io.MouseWheel = 0
+                changed = true
             end
         end
 
-        if suffix then
-            imgui.SameLine(0, gap)
-            imgui.TextDisabled("%s", suffix)
+        imgui.SameLine(0, gap)
+        local atDefault = math.abs(cdata[0] - spec.default) < 1e-6
+        if atDefault then imgui.PushStyleColor(imgui.Col.Text, imgui.GetStyle().Colors[imgui.Col.TextDisabled]) end
+        if imgui.Button(st.resetId) and not atDefault then
+            cdata[0] = spec.default
+            changed = true
         end
+        if atDefault then imgui.PopStyleColor() end
+        imguiF.CustomTooltip(("Reset to %.2f"):format(spec.default))
 
         if changed then
-            if integer then
-                cdata[0] = math.floor(cdata[0] + 0.5)
-            else
-                cdata[0] = snapToStep(cdata[0], step)
-            end
-            if cdata[0] < min then cdata[0] = min end
-            if cdata[0] > max then cdata[0] = max end
-            if opts.clamp then opts.clamp(cdata) end
+            cdata[0] = spec.clamp(cdata[0])
             markDirty()
         end
         return changed
     end
 
-    local function labeledRow(id, label, cdata, min, max, opts)
-        opts = opts or {}
-        if opts.live then imgui.PushStyleColor(imgui.Col.Text, accentVec) end
+    local function labeledRow(id, label, cdata, spec)
+        if spec.live then imgui.PushStyleColor(imgui.Col.Text, accentVec) end
+        imgui.AlignTextToFramePadding()
         imgui.Text("%s", label)
-        if opts.live then imgui.PopStyleColor() end
-        if opts.tooltip then imguiF.CustomTooltip(opts.tooltip) end
+        if spec.live then imgui.PopStyleColor() end
+        if spec.labelTip then imguiF.CustomTooltip(spec.labelTip) end
         imgui.SameLine(scaleM.f(LABEL_COL))
-        return valueRow(id, cdata, min, max, opts)
+        return valueRow(id, cdata, spec)
     end
 
-    local function clampSensCdata(c) c[0] = clampSens(c[0]) end
-    local function clampZoomCdata(c) c[0] = clampZoom(c[0]) end
-    local function clampStepCdata(c) c[0] = clampStep(c[0]) end
-    local function clampDpiCdata(c) c[0] = clampDpi(c[0]) end
-
-    local hipRowOpts = {
-        tooltip = "Look speed while walking around.",
-        clamp = clampSensCdata,
+    local mainSpec = {
+        slMin = MAIN_SLIDER_MIN, slMax = MAIN_SLIDER_MAX, default = 1.0, clamp = clampMain,
+        labelTip = "Look speed on foot. 1.00 is the game's own speed at the current Options mouse sensitivity.",
+        tooltip = "Drag, or scroll to nudge (Shift is finer).",
     }
-    local zoomRowOpts = {
-        tooltip = "Look speed while ADS or holding right mouse.",
-        clamp = clampZoomCdata,
+    local adsSpec = {
+        slMin = RATIO_SLIDER_MIN, slMax = RATIO_SLIDER_MAX, default = 1.0, clamp = clampRatio,
+        labelTip = "Multiplies main while aiming. 1.00 turns exactly like walking.",
+        tooltip = "Drag, or scroll to nudge (Shift is finer).",
     }
-    local weaponRowOpts = {}
-    for i = 1, #WEAPONS do
-        local wep = WEAPONS[i]
-        wep.checkboxId = '##ov' .. wep.key
-        weaponRowOpts[wep.key] = {clamp = clampZoomCdata}
+    local vehicleSpec = {
+        slMin = RATIO_SLIDER_MIN, slMax = RATIO_SLIDER_MAX, default = 1.0, clamp = clampRatio,
+        labelTip = "Multiplies main in a vehicle. The car camera smooths and recentres, so it has no cm/360.",
+        tooltip = "Drag, or scroll to nudge (Shift is finer).",
+    }
+    local weaponSpecs = {}
+    for _, wep in ipairs(WEAPONS) do
+        weaponSpecs[wep.key] = {
+            slMin = RATIO_SLIDER_MIN, slMax = RATIO_SLIDER_MAX, default = 1.0, clamp = clampRatio,
+            classId = 'To class##cl' .. wep.key,
+        }
     end
-    local stepRowOpts = {
-        windowed = false,
-        tooltip = "How much scroll, 1-8 + arrows, and snap move by.",
-        clamp = clampStepCdata,
-    }
-    local dpiRowOpts = {
-        integer = true,
-        tooltip = "Your mouse DPI, for the eDPI readout only. Does not change the game.",
-        clamp = clampDpiCdata,
-    }
-    local lastFallbackAim, fallbackAimText
-    local lastEdpiDpi, lastEdpiHip, edpiText
 
-    local function refreshDynamicLabels(info)
-        if lastFallbackAim ~= Multipliers.zoom[0] then
-            lastFallbackAim = Multipliers.zoom[0]
-            fallbackAimText = string.format("uses Aiming  %.2f", lastFallbackAim)
-        end
+    -- Readouts, rebuilt only when an input to them changes.
+    local readoutKey
+    local mainDetail, adsDetail, dpiNote = "", "", ""
+    local function fmtTrack(mul, dpi, k, fov)
+        local inches = inPer360(mul, dpi, k, fov)
+        return (("%.2f cm  /  %.2f in per 360"):format(inches * CM_PER_IN, inches)):gsub('%%', '%%%%')
+    end
+    local function refreshReadouts()
         local dpi = Settings.dpi[0]
-        if lastEdpiDpi ~= dpi or lastEdpiHip ~= info.hip then
-            lastEdpiDpi, lastEdpiHip = dpi, info.hip
-            edpiText = string.format("eDPI %d", math.floor(dpi * info.hip + 0.5))
+        local main, ads, veh = Look.main[0], Look.ads[0], Look.vehicle[0]
+        local accel, real = menuAccel()
+        local key = table.concat({dpi, main, ads, veh, accel}, '|')
+        for _, wep in ipairs(WEAPONS) do key = key .. '|' .. Weapons[wep.key][0] end
+        if key == readoutKey then return end
+        readoutKey = key
+
+        local aim = main * ads
+        mainSpec.track = fmtTrack(main, dpi, K_ON_FOOT, FOV_ON_FOOT)
+        adsSpec.track = fmtTrack(aim, dpi, K_AIM, FOV_AIM)
+        vehicleSpec.track = ("effective %.3f"):format(main * veh)
+        mainDetail = ("eDPI %.0f  (%d DPI x %.3f)    CS2 %.3f"):format(dpi * main, dpi, main, cs2Equivalent(main))
+        adsDetail = ("ADS eDPI %.0f    CS2 %.3f    effective %.3f"):format(dpi * aim, cs2Equivalent(aim), aim)
+        for _, wep in ipairs(WEAPONS) do
+            local spec = weaponSpecs[wep.key]
+            local v = Weapons[wep.key][0]
+            if wep.scope then
+                spec.track = ("scope: speed follows the zoom, x%.3f"):format(aim * v)
+            else
+                spec.track = fmtTrack(aim * v, dpi, K_AIM, wep.fov)
+            end
+            spec.labelTip = (wep.scope
+                and "%s. Multiplies ADS for this gun. The scope camera turns 3.0 x FOV/80 per count, so it slows as you zoom."
+                or ("%s. Multiplies ADS for this gun. Aim camera FOV " .. wep.fov .. "."))
+                :format(wep.name)
+        end
+        dpiNote = ("Options mouse sensitivity %.5f%s. Yaw per count = 2.5 x FOV/80 x that; on foot and aiming use FOV 70, AK/M4 50, country rifle 35.")
+            :format(accel, real and "" or " (not readable here, assumed the default)")
+    end
+
+    local cmBuf  = ffi.new('float[1]', 30.0)
+    local cs2Buf = ffi.new('float[1]', 1.0)
+    local dpiBefore, dpiPending
+
+    -- Not rounded: a conversion should land on the exact cm/360 it names.
+    local function setMain(v, why)
+        Look.main[0] = clampMain(v)
+        markDirty()
+        notification.Notification(scriptName, ("Main set to %.3f (%s)."):format(Look.main[0], why), "success", 4.0)
+    end
+
+    local function drawDpi()
+        local dpi = Settings.dpi
+        imgui.AlignTextToFramePadding()
+        imgui.Text("Mouse DPI")
+        imguiF.CustomTooltip("Your mouse's DPI (CPI). The game cannot read it, so enter it here. It only drives the readouts.")
+        imgui.SameLine(scaleM.f(LABEL_COL))
+        imgui.PushItemWidth(scaleM.f(INPUT_W))
+        local before = dpi[0]
+        if imgui.InputInt('##dpi', dpi, 0, 0, imgui.InputTextFlags.AutoSelectAll) then
+            dpi[0] = clampDpi(dpi[0])
+        end
+        if imgui.IsItemActivated() then dpiBefore = before end
+        if imgui.IsItemDeactivatedAfterEdit() then
+            dpi[0] = clampDpi(dpi[0])
+            if dpiBefore and dpiBefore ~= dpi[0] then
+                dpiPending = {from = dpiBefore, to = dpi[0]}
+            end
+            markDirty()
+        end
+        imgui.PopItemWidth()
+
+        if dpiPending then
+            local newMain = clampMain(Look.main[0] * dpiPending.from / dpiPending.to)
+            imgui.TextWrapped("%s", ("DPI changed from %d to %d. Rescale main from %.3f to %.4f to keep the same cm/360?")
+                :format(dpiPending.from, dpiPending.to, Look.main[0], newMain))
+            if imgui.Button("Keep the same feel") then
+                setMain(newMain, "same cm/360 at " .. dpiPending.to .. " DPI")
+                dpiPending = nil
+            end
+            imgui.SameLine()
+            if imgui.Button("No, keep main") then dpiPending = nil end
+        end
+
+        imgui.AlignTextToFramePadding()
+        imgui.Text("From cm/360")
+        imguiF.CustomTooltip("Set main to turn 360 degrees in this many centimetres of mouse travel, on foot.")
+        imgui.SameLine(scaleM.f(LABEL_COL))
+        imgui.PushItemWidth(scaleM.f(INPUT_W))
+        imgui.InputFloat('##cm', cmBuf, 0, 0, '%.2f', imgui.InputTextFlags.AutoSelectAll)
+        imgui.PopItemWidth()
+        imgui.SameLine()
+        if imgui.Button("Set##cm") and cmBuf[0] > 0 then
+            setMain(mainFromCm(cmBuf[0], Settings.dpi[0]), ("%.2f cm/360"):format(cmBuf[0]))
+        end
+
+        imgui.AlignTextToFramePadding()
+        imgui.Text("From CS2")
+        imguiF.CustomTooltip("Set main from a Counter-Strike 2 sensitivity at the same DPI, matched by cm/360 (0.022 degrees per count).")
+        imgui.SameLine(scaleM.f(LABEL_COL))
+        imgui.PushItemWidth(scaleM.f(INPUT_W))
+        imgui.InputFloat('##cs2', cs2Buf, 0, 0, '%.3f', imgui.InputTextFlags.AutoSelectAll)
+        imgui.PopItemWidth()
+        imgui.SameLine()
+        if imgui.Button("Set##cs2") and cs2Buf[0] > 0 then
+            setMain(mainFromCs2(cs2Buf[0]), ("CS2 %.3f"):format(cs2Buf[0]))
+        end
+        imgui.PushStyleColor(imgui.Col.Text, imgui.GetStyle().Colors[imgui.Col.TextDisabled])
+        imgui.TextWrapped("%s", dpiNote)
+        imgui.PopStyleColor()
+    end
+
+    local function drawWeapons(info)
+        imgui.TextDisabled("Multiplies ADS for that gun. 1.00 aims exactly like ADS.")
+        for _, class in ipairs(WEAPON_CLASSES) do
+            imgui.Spacing()
+            imgui.TextDisabled("%s", class.name)
+            for _, wep in ipairs(class.weapons) do
+                local spec = weaponSpecs[wep.key]
+                spec.live = info.wep == wep
+                spec.extraW = imgui.CalcTextSize("To class").x + imgui.GetStyle().FramePadding.x * 2
+                labeledRow(wep.key, wep.name, Weapons[wep.key], spec)
+                imgui.SameLine(0, scaleM.f(6))
+                if imgui.Button(spec.classId) then
+                    local v = Weapons[wep.key][0]
+                    for _, other in ipairs(class.weapons) do Weapons[other.key][0] = v end
+                    markDirty()
+                end
+                imguiF.CustomTooltip(("Apply %.3f to every %s."):format(Weapons[wep.key][0], class.name:lower()))
+            end
         end
     end
 
@@ -1044,68 +1387,29 @@ if hasUI then
 
     local function drawLook()
         local info = liveInfo()
-        refreshDynamicLabels(info)
+        refreshReadouts()
 
-        styleM.section("Look speed")
-        imgui.TextDisabled("1.00 is the game's own speed. Normal and Aiming are independent.")
+        styleM.section("Sensitivity")
+        mainSpec.live = info.kind == 'main'
+        labeledRow("main", "Main", Look.main, mainSpec)
+        imgui.TextDisabled("%s", mainDetail)
 
-        hipRowOpts.live = info.liveId == 'hip'
-        labeledRow("hip", "Normal", Multipliers.global, SENS_MIN, SENS_MAX, hipRowOpts)
-
-        zoomRowOpts.live = info.liveId == 'zoom'
-        labeledRow("zoom", "Aiming", Multipliers.zoom, ZOOM_MIN, ZOOM_MAX, zoomRowOpts)
-        imgui.TextDisabled("The cyan row is live. Press F7 to test without closing this window.")
-
-        styleM.section("Adjustment")
-        stepRowOpts.format = FLOAT_FORMATS[stepDecimals(Settings.step[0])]
-        labeledRow("step", "Nudge", Settings.step, STEP_MIN, STEP_MAX, stepRowOpts)
-        imgui.Text("Presets")
-        imgui.SameLine(scaleM.f(LABEL_COL))
-        if imgui.SmallButton("Fine  0.001") then Settings.step[0] = 0.001 markDirty() end
-        imgui.SameLine()
-        if imgui.SmallButton("Normal  0.01") then Settings.step[0] = 0.01 markDirty() end
-        imgui.SameLine()
-        if imgui.SmallButton("Coarse  0.05") then Settings.step[0] = 0.05 markDirty() end
-        imgui.TextDisabled("Scroll any speed slider to nudge. Hold Shift for a finer step.")
-
-        styleM.section("Mouse")
-        dpiRowOpts.suffix = edpiText
-        labeledRow("dpi", "DPI", Settings.dpi, DPI_MIN, DPI_MAX, dpiRowOpts)
-        imgui.TextDisabled("DPI is used for the eDPI readout only; it does not change GTA input.")
-    end
-
-    local function drawWeapons()
-        local info = liveInfo()
-        refreshDynamicLabels(info)
-
-        styleM.section("Per-gun aiming")
-        imgui.TextDisabled("Enable a row to replace Aiming for that weapon group.")
-        imgui.TextDisabled("A newly enabled row starts at the current Aiming value.")
         imgui.Spacing()
-
-        for i = 1, #WEAPONS do
-            local wep = WEAPONS[i]
-            local key = wep.key
-            local live = info.liveId == key
-            if imgui.Checkbox(wep.checkboxId, Overrides[key]) then
-                if Overrides[key][0] then Multipliers[key][0] = Multipliers.zoom[0] end
-                markDirty()
-            end
-            imguiF.CustomTooltip(wep.hint)
-            imgui.SameLine()
-            if live then imgui.PushStyleColor(imgui.Col.Text, accentVec) end
-            imgui.Text("%s", wep.row)
-            if live then imgui.PopStyleColor() end
-            imguiF.CustomTooltip(wep.hint)
-            imgui.SameLine(scaleM.f(LABEL_COL))
-            if Overrides[key][0] then
-                local opts = weaponRowOpts[key]
-                opts.live = live
-                valueRow(key, Multipliers[key], ZOOM_MIN, ZOOM_MAX, opts)
-            else
-                imgui.TextDisabled("%s", fallbackAimText)
-            end
+        if imgui.CollapsingHeader("Aim and vehicle", imgui.TreeNodeFlags.DefaultOpen) then
+            adsSpec.live = info.kind == 'ads' and info.wep == nil
+            labeledRow("ads", "ADS  x", Look.ads, adsSpec)
+            imgui.TextDisabled("%s", adsDetail)
+            vehicleSpec.live = info.kind == 'vehicle'
+            labeledRow("vehicle", "Vehicle  x", Look.vehicle, vehicleSpec)
         end
+        if imgui.CollapsingHeader("Per weapon") then
+            drawWeapons(info)
+        end
+        if imgui.CollapsingHeader("Mouse DPI and cm/360", imgui.TreeNodeFlags.DefaultOpen) then
+            drawDpi()
+        end
+        imgui.Spacing()
+        imgui.TextDisabled("The cyan row is live. F7 tests look without closing this window.")
     end
 
     local INTERFACE_OPTS = {
@@ -1131,18 +1435,20 @@ if hasUI then
 
     local function drawAbout()
         imgui.Text("sensitivity v%s", scriptVersion)
-        imgui.TextWrapped("Two direct look-speed controls for GTA SA and SA-MP, with optional aiming overrides by weapon group.")
-        styleM.section("The two numbers")
-        imgui.TextWrapped("Normal is look speed while walking. Aiming is look speed while ADS. They are independent - Aiming 0.50 is half speed while aimed, whatever Normal is.")
-        imgui.TextWrapped("1.00 is the game's own speed. Per-gun rows, when ticked, replace Aiming for that gun only.")
+        imgui.TextWrapped("One main look sensitivity for GTA SA and SA-MP, with ADS, vehicle and per-weapon multipliers on top of it.")
+        styleM.section("The model")
+        imgui.TextWrapped("On foot: main. In a vehicle: main x Vehicle. Aiming: main x ADS x the gun's multiplier.")
+        imgui.TextWrapped("Main 1.00 is the game's own speed at your Options mouse sensitivity. Every multiplier defaults to 1.00.")
         styleM.section("Right now")
-        refreshStatus()
-        imgui.TextWrapped("%s", statusPlain1)
-        imgui.TextWrapped("%s", statusLine2)
+        local a, b, c = statusLines()
+        imgui.TextWrapped("%s", (a:gsub('{%x%x%x%x%x%x}', '')))
+        imgui.TextWrapped("%s", b)
+        imgui.TextWrapped("%s", c)
         styleM.section("Keys")
-        imgui.TextDisabled("1 + arrows: Normal. 2 + arrows: Aiming. 3-8: per-gun.")
+        imgui.TextDisabled("Hold 1 main, 2 ADS, 3 vehicle, 4 held gun, + Left/Right. Shift is finer.")
         imgui.TextDisabled("F6 opens this window. F7 releases the cursor to test look. Escape closes it.")
-        imgui.TextDisabled("Scroll a slider to nudge. Shift+scroll is finer.")
+        imgui.TextDisabled("Ctrl+click or double-click a slider to type. Scroll a slider to nudge.")
+        imgui.TextDisabled("/sens measure counts a real 360 turn in game.")
     end
 
     local TITLEBAR_FILL = imgui.ImVec4(0x1A / 255, 0x20 / 255, 0x29 / 255, 1.0)
@@ -1208,6 +1514,7 @@ if hasUI then
         escape = true,
         onClose = function()
             holdCursor[0] = true
+            dpiPending = nil
             ui.keybindsM.cancel()
             saveConfig()
         end,
@@ -1221,12 +1528,9 @@ if hasUI then
 
             if imgui.BeginTabBar("##sensTabs") then
                 if imgui.BeginTabItem("Look") then
-                    if imgui.BeginChild("##sensLookBody", bodySize(), false) then drawLook() end
-                    imgui.EndChild()
-                    imgui.EndTabItem()
-                end
-                if imgui.BeginTabItem("Per gun") then
-                    if imgui.BeginChild("##sensGunBody", bodySize(), false) then drawWeapons() end
+                    wheelRowHoveredPrev, wheelRowHovered = wheelRowHovered, false
+                    local flags = wheelRowHoveredPrev and imgui.WindowFlags.NoScrollWithMouse or 0
+                    if imgui.BeginChild("##sensLookBody", bodySize(), false, flags) then drawLook() end
                     imgui.EndChild()
                     imgui.EndTabItem()
                 end
@@ -1257,7 +1561,7 @@ if hasUI then
             end
             imgui.SameLine()
             if imgui.Button("Copy") then copySettings() end
-            imguiF.CustomTooltip("Copy Normal / Aiming / per-gun values.")
+            imguiF.CustomTooltip("Copy main, multipliers and DPI.")
             imgui.SameLine()
             if imgui.Button("Reset to defaults") then
                 local keptX = Windows.positions.Settings.x
@@ -1270,7 +1574,8 @@ if hasUI then
                 local pos = Windows.positions.Settings
                 pos.x, pos.y = keptX, keptY
                 Windows.states.Settings[0] = true
-                Settings.schema[0] = 4
+                Settings.schema[0] = 5
+                dpiPending = nil
                 uiScaleDirty = true
                 windows:buildSizes()
                 saveConfig()
@@ -1315,6 +1620,10 @@ function main()
         sampRegisterChatCommand("sens", dispatch)
         say(("v%s loaded - %s. Type {6BB6E8}/sens help{FFFFFF} for commands."):format(
             scriptVersion, Settings.Enable[0] and "look scaling on" or "currently disabled"), CLR_BLUE)
+        if migratedFrom then
+            say(("Settings converted to the new model: main %.3f, ADS x%.3f. What you felt before is unchanged.")
+                :format(Look.main[0], Look.ads[0]), CLR_GREEN)
+        end
     end
     log(("ready - /sens%s"):format(hasUI and " (settings window available)" or " (no UI libraries)"))
 
@@ -1326,6 +1635,7 @@ function main()
         pollKeybinds()
         watchConfigEdits()
         applyMouse()
+        pollMeasure(now)
         pollAdjust(now)
         if cfgDirty ~= 0 and now - cfgDirty > 0.4 then flushCfg() end
     end

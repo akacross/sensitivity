@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+One main sensitivity with multipliers on top, and real cm/360.
+
+- **One main sensitivity** (1.00 = the game's own speed at the Options slider) with multipliers on top: vehicle = main x Vehicle, aiming = main x ADS x the held gun. Every multiplier defaults to 1.00; Vehicle is new.
+- **Per weapon is one multiplier per gun** (13 guns in five classes) with a "To class" button.
+- Sliders keep a fixed range (main 0.01-2.00, multipliers 0.10-2.00); the box beside each keeps typed values to 0.001 and accepts values past the track. Scroll is 0.01, Shift 0.001; each row has Reset.
+- **DPI drives cm/360 and in/360**, eDPI and a CS2 equivalent, from the camera math in gta_sa.exe. Changing DPI offers to rescale main to keep the same cm/360. `/sens measure` measures your real cm/360 over a full turn.
+- Holding RMB in a vehicle no longer counts as aiming. Adjust keys: 1 main, 2 ADS, 3 vehicle, 4 held gun.
+- 0.4.x settings are converted so every speed stays the same, and the old files are left in place for downgrades.
+- **A log file and a `/sens log` command.** Everything the mod reports now also goes to `moonloader/logs/akacross.log` (one file shared by every akacross mod, rotated at 1 MB). `/sens log` shows what reaches chat and where the file is; `/sens log <off|error|warn|info|debug|trace>` changes it. moonloader.log keeps only warnings and errors.
+- **Toasts from different mods share one stack** instead of drawing over each other, with redesigned cards (a repeated message shows a count instead of stacking copies). Toasts no longer leak ImGui windows over a long session.
+
 ## 0.4.1
 
 **Shared runtime**
