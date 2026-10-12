@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1
+
+Shared-runtime catch-up: safer repairs, settings that save themselves, and updates offered instead of installed.
+
+- A missing or damaged file is repaired from this version's own copy, never a newer one.
+- Settings save themselves two seconds after you stop changing them, and when the game closes.
+- **Updates are offered, never installed on their own**: Interface tab > Updates shows what an update would download, and `/sens update` installs it. Checking at startup is off by default.
+- Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; `/perf` shows what every akacross mod costs per frame.
+- A key you have just bound no longer fires on the same press that bound it.
+- Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).
+
 ## 0.5.0
 
 One main sensitivity with multipliers on top, and real cm/360.

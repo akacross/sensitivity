@@ -1,8 +1,13 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.0")
+script_version("0.5.1")
 script_authors("akacross")
-script_url("https://akacross.net/")
+script_url("https://gitlab.com/akacross/sensitivity")
+
+-- Profiler first (akacross.perf): it has to see every wait() and event handler
+-- this script registers. Inert until /perf turns it on for every mod at once.
+do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
 
 --[[
     sensitivity - one main look sensitivity, and multipliers on top of it.
@@ -67,66 +72,179 @@ script_url("https://akacross.net/")
 local thisScriptRef = thisScript()
 local scriptName    = thisScriptRef.name
 local scriptVersion = tostring(thisScriptRef.version or '')
-if scriptVersion == '' then scriptVersion = '0.5.0' end
 local shortName     = "sensitivity"
+local MOD_ID        = 'sensitivity'
+local REPO_URL      = 'https://gitlab.com/akacross/sensitivity'
+local RELEASE_REF   = 'v' .. scriptVersion
 
 local terminating = false
 
 -- ---------------------------------------------------------------------------
 -- Dependencies
 -- ---------------------------------------------------------------------------
-local REQUIRED = {
-    {'moonloader',      'lib/moonloader.lua'},
-    {'ffi',             'ffi (LuaJIT)'},
-    {'akacross.pad',    'lib/akacross/pad.lua'},
-    {'akacross.config', 'lib/akacross/config.lua'},
-    {'akacross.chat',   'lib/akacross/chat.lua'},
-    {'akacross.hotkeys','lib/akacross/hotkeys.lua'},
+local DEPENDENCIES = {
+    {name = 'moonloader',             var = 'moonloader'},
+    {name = 'ffi',                    var = 'ffi'},
+    {name = 'akacross.pad',           var = 'pad'},
+    {name = 'akacross.config',        var = 'configM'},
+    {name = 'akacross.log',           var = 'logM'},
+    {name = 'akacross.commands',      var = 'cmdM'},   -- chat commands, handed back on terminate
+    {name = 'sensitivity.look',       var = 'lookM'},   -- the look maths (host-tested)
+    {name = 'akacross.chat',          var = 'chatM'},
+    {name = 'akacross.hotkeys',       var = 'hotkeysM'},
+    {name = 'akacross.mimgui',        var = 'imgui', required = false},  -- UI group
+    {name = 'akacross.scale',         var = 'scaleM', required = false},
+    {name = 'akacross.window',        var = 'windowM', required = false},
+    {name = 'akacross.cursor',        var = 'cursorM', required = false},
+    {name = 'akacross.notifications', var = 'notification', required = false},
+    {name = 'akacross.style',         var = 'styleM', required = false},
+    {name = 'akacross.interface',     var = 'interfaceM', required = false},
+    {name = 'akacross.imgui_funcs',   var = 'imguiF', required = false},
+    {name = 'akacross.font_atlas',    var = 'fontAtlasM', required = false},
+    {name = 'akacross.app',           var = 'appM', required = false},
+    {name = 'akacross.updater',       var = 'updaterM'},   -- the release flow (UI-free)
+    {name = 'akacross.update_ui',     var = 'updateUiM', required = false},   -- its banner, section and window
+    {name = 'akacross.ui',            var = 'uiM', required = false},
 }
 
-local mods = {}
-for _, dep in ipairs(REQUIRED) do
-    local ok, mod = pcall(require, dep[1])
-    if not ok or (type(mod) ~= 'table' and type(mod) ~= 'function') then
-        print(("[%s] cannot start - %s is missing or broken: %s")
-            :format(shortName:upper(), dep[2], tostring(mod)))
-        return
+-- Self-heal list: every file of the release closure that is ours to serve,
+-- fetched by deps when absent (lib/akacross/test/entry_check.lua checks it is
+-- complete). Third-party libraries are not ours to redistribute and stay out.
+-- Not DEPENDENCIES, whose order is the require sequence.
+local OWN_FILES = {
+    'akacross/carbJsonConfig.lua', 'akacross/chat.lua', 'akacross/config.lua',
+    'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/font_atlas.lua', 'akacross/hash.lua',
+    'akacross/hotkeys.lua', 'akacross/imgui_funcs.lua', 'akacross/interface.lua',
+    'akacross/keybinds.lua', 'akacross/log.lua', 'akacross/notifications.lua',
+    'akacross/overlay_client.lua', 'akacross/pad.lua', 'akacross/scale.lua', 'akacross/style.lua',
+    'akacross/window.lua',
+    'akacross/app.lua', 'akacross/fonts.lua', 'akacross/ui.lua',
+    'akacross/update_ui.lua', 'akacross/updater.lua',
+    'akacross/commands.lua',
+    'akacross/perf.lua', 'akacross/perf_host.lua',   -- /perf, every mod at once
+    'sensitivity/look.lua',
+}
+
+-- ---------------------------------------------------------------------------
+-- Bootstrap (BOOT-2/3): the same bytes in every mod - only the identity locals
+-- (MOD_ID, REPO_URL, RELEASE_REF), DEPENDENCIES and OWN_FILES above it differ.
+-- lib/akacross/test/entry_check.lua fails any entry whose copy has drifted.
+-- ---------------------------------------------------------------------------
+
+-- Pinned to THIS release's tag, never a branch. A repair restores the bytes the
+-- installed version shipped; fetching a missing file from main would install
+-- newer code nobody asked for, which is an update - and updates are offered,
+-- never pushed.
+local LIB_URL = REPO_URL .. '/-/raw/' .. RELEASE_REF .. '/lib/'
+
+-- Stage zero: fetch deps.lua itself when it is the file that is missing or too
+-- old to run deps.prepare. Natives only - it repairs the thing it would import.
+local function bootstrapDeps()
+    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
+        return false
     end
-    mods[dep[1]] = mod
+    local path = getWorkingDirectory() .. '\\lib\\akacross\\deps.lua'
+    local probe = io.open(path, 'rb')
+    local text = probe and probe:read('*a') or ''
+    if probe then probe:close() end
+    if text:find('function deps.prepare', 1, true) then return false end
+    if #text > 0 then
+        -- an old copy is replaced at most once per version: a tag still
+        -- serving it must not be refetched every launch
+        local markerDir = getWorkingDirectory() .. '\\config\\' .. MOD_ID
+        local mf = io.open(markerDir .. '\\.depsboot', 'rb')
+        local seen = mf and mf:read('*a')
+        if mf then mf:close() end
+        if seen == scriptVersion then return false end
+        createDirectory(markerDir)
+        mf = io.open(markerDir .. '\\.depsboot', 'wb')
+        if mf then mf:write(scriptVersion); mf:close() end
+    end
+
+    print('[' .. shortName:upper() .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing') .. ' - fetching it, then repairing the rest')
+    createDirectory(getWorkingDirectory() .. '\\lib')
+    createDirectory(getWorkingDirectory() .. '\\lib\\akacross')
+    local staging = path .. '.new'
+    os.remove(staging)
+    downloadUrlToFile(LIB_URL .. 'akacross/deps.lua', staging, function(_, status)
+        if status == 6 then
+            lua_thread.create(function()
+                wait(750)   -- status 6 fires before the handle closes
+                if not loadfile(staging) then os.remove(staging) return end
+                os.remove(path)
+                if not os.rename(staging, path) then
+                    -- Wine/Windows: rename fails while any handle is open
+                    local src = io.open(staging, 'rb')
+                    local dst = src and io.open(path, 'wb')
+                    if dst then dst:write(src:read('*a')); dst:close() end
+                    if src then src:close() end
+                    os.remove(staging)
+                end
+                thisScriptRef:reload()
+            end)
+        end
+    end)
+    return true
 end
 
-local ffi     = mods['ffi']
-local pad     = mods['akacross.pad']
-local configM = mods['akacross.config']
-local chatM   = mods['akacross.chat']
-local hotkeysM = mods['akacross.hotkeys']
+if bootstrapDeps() then
+    function main() wait(-1) end
+    return
+end
 
-local UI_MODULES = {
-    {'imgui',     'akacross.mimgui'},
-    {'scaleM',    'akacross.scale'},
-    {'windowM',   'akacross.window'},
-    {'cursorM',   'akacross.cursor'},
-    {'notification','akacross.notifications'},
-    {'styleM',    'akacross.style'},
-    {'keybindsM', 'akacross.keybinds'},
-    {'interfaceM', 'akacross.interface'},
-    {'imguiF',    'akacross.imgui_funcs'},
-    {'fontAtlasM','akacross.font_atlas'},
+-- Everything after stage zero is deps.prepare: sync against this release's
+-- manifest (fetched once when absent), self-heal missing files, then load
+-- DEPENDENCIES in order. `repairing` means a download is under way and the
+-- script reloads when it lands, so this instance parks.
+local okDeps, deps = pcall(require, 'akacross.deps')
+if not (okDeps and type(deps) == 'table' and deps.prepare) then
+    print('[' .. shortName:upper() .. '] cannot start - lib/akacross/deps.lua is unavailable')
+    return
+end
+local modules, depReport, repairing = deps.prepare{
+    label        = shortName:upper(),
+    mod          = MOD_ID,
+    version      = scriptVersion,
+    manifestUrls = {   -- this version's manifest only; deps rejects any other version
+        LIB_URL .. MOD_ID .. '/manifest.lua',
+    },
+    files        = OWN_FILES,
+    baseUrl      = LIB_URL,
+    markerDir    = getWorkingDirectory() .. '\\config\\' .. MOD_ID,
+    reinstallUrl = REPO_URL .. '/-/releases',
+    reload       = function() thisScriptRef:reload() end,
+    dependencies = DEPENDENCIES,
 }
-local ui = {}
-local hasUI = true
-for _, entry in ipairs(UI_MODULES) do
-    local ok, mod = pcall(require, entry[2])
-    if not ok or type(mod) ~= 'table' then
-        hasUI = false
-        break
-    end
-    ui[entry[1]] = mod
+if repairing then
+    function main() wait(-1) end
+    return
+end
+-- deps.load has already printed what is missing and installed a main() that
+-- repeats it in chat; a module cannot abort the chunk that required it.
+if not depReport.ok then return end
+
+local ffi      = modules.ffi
+local pad      = modules.pad
+local configM  = modules.configM
+local chatM    = modules.chatM
+local hotkeysM = modules.hotkeysM
+local updaterM = modules.updaterM
+
+-- errors and warnings to moonloader.log, info and above to logs\akacross.log
+local logM = modules.logM
+local cmdM = modules.cmdM
+local lookM = modules.lookM
+local log = logM.setup{name = scriptName}
+
+local UI_GROUP = {'imgui', 'scaleM', 'windowM', 'cursorM', 'notification', 'styleM', 'interfaceM', 'imguiF', 'fontAtlasM', 'appM', 'uiM', 'updateUiM'}
+local ui, hasUI = {}, true
+for _, var in ipairs(UI_GROUP) do
+    if type(modules[var]) ~= 'table' then hasUI = false; break end
+    ui[var] = modules[var]
 end
 if not hasUI then
     ui = {}
-    print(("[%s] no settings window (the shared UI libraries are not installed); commands still work")
-        :format(shortName:upper()))
+    log.warn("no settings window (the shared UI libraries are not all installed); commands still work")
 end
 
 -- ---------------------------------------------------------------------------
@@ -135,7 +253,7 @@ end
 local C = chatM.colors
 local CLR_GREY, CLR_GREEN, CLR_YELLOW, CLR_RED, CLR_BLUE =
     C.grey, C.green, C.yellow, C.red, C.blue
-local say, log, L = chatM.helpers(scriptName, shortName) -- log/L: logs\akacross.log
+local say = chatM.helpers(scriptName, shortName)
 
 -- ---------------------------------------------------------------------------
 -- Weapons / ranges
@@ -194,89 +312,44 @@ local LEGACY_GROUPS = {
 }
 local LEGACY_ORDER = {'sniper', 'deagle', 'shotgun', 'ar', 'smg', 'sawn'}
 
-local ADS_CAM = {}
-for _, m in ipairs({5, 7, 8, 34, 39, 40, 41, 42, 45, 46, 49, 51, 52, 53, 55, 65}) do
-    ADS_CAM[m] = true
-end
+-- The look maths - ranges, clamps, the camera formula, the cm/360 and CS2
+-- conversions, the aim cameras, which row applies - are sensitivity.look's
+-- (host-tested). Only the slider tracks and the menu read stay here.
+local L = lookM
 
 -- Slider track ranges are what a drag covers; typed values may go to the hard
 -- range, and the slider leaves an out-of-track value alone until it is dragged.
 local MAIN_SLIDER_MIN,  MAIN_SLIDER_MAX  = 0.01, 2.00
 local RATIO_SLIDER_MIN, RATIO_SLIDER_MAX   = 0.10, 2.00
-local MAIN_MIN,  MAIN_MAX  = 0.001, 10.00
-local RATIO_MIN, RATIO_MAX = 0.01,  10.00
-local APPLIED_MIN, APPLIED_MAX = 0.0001, 100.0
+local MAIN_MIN,  MAIN_MAX  = L.MAIN_MIN, L.MAIN_MAX
+local RATIO_MIN, RATIO_MAX = L.RATIO_MIN, L.RATIO_MAX
 local DRAG_STEP, FINE_STEP = 0.01, 0.001
-local UI_SCALE_MIN, UI_SCALE_MAX = 0.5, 2.0
-local DPI_MIN, DPI_MAX, DPI_DEFAULT = 50, 32000, 800
+local UI_SCALE_MIN, UI_SCALE_MAX = L.UI_SCALE_MIN, L.UI_SCALE_MAX
+local DPI_MIN, DPI_MAX, DPI_DEFAULT = L.DPI_MIN, L.DPI_MAX, L.DPI_DEFAULT
 
-local function clampRange(v, lo, hi, fallback)
-    if type(v) ~= 'number' or v ~= v then return fallback or lo end
-    if v < lo then return lo end
-    if v > hi then return hi end
-    return v
-end
-
-local function roundTo(v, step)
-    return math.floor(v / step + 0.5) * step
-end
-
-local function clampMain(v) return clampRange(v, MAIN_MIN, MAIN_MAX, 1.0) end
-local function clampRatio(v) return clampRange(v, RATIO_MIN, RATIO_MAX, 1.0) end
-local function clampApplied(v) return clampRange(v, APPLIED_MIN, APPLIED_MAX, 1.0) end
-local function clampUiScale(v) return clampRange(v, UI_SCALE_MIN, UI_SCALE_MAX, 1.0) end
-local function clampDpi(v)
-    v = math.floor((tonumber(v) or DPI_DEFAULT) + 0.5)
-    return clampRange(v, DPI_MIN, DPI_MAX, DPI_DEFAULT)
-end
+local clampRange, roundTo = L.clampRange, L.roundTo
+local clampMain, clampRatio, clampApplied, clampUiScale, clampDpi =
+    L.clampMain, L.clampRatio, L.clampApplied, L.clampUiScale, L.clampDpi
 
 -- ---------------------------------------------------------------------------
 -- Camera math
 -- ---------------------------------------------------------------------------
-local RAD2DEG = 180 / math.pi
-local ACCEL_DEFAULT = 0.0025         -- CMenuManager default, MenuManager.cpp
-local K_ON_FOOT, K_AIM = 2.5, 2.5    -- FollowPed_SA / AimWeapon, see header
-local FOV_ON_FOOT, FOV_AIM = 70, 70
-local CS2_YAW = 0.022                -- CS2 degrees per count per 1.0 sens
-local CM_PER_IN = 2.54
+local K_ON_FOOT, K_AIM, FOV_ON_FOOT, FOV_AIM = L.K_ON_FOOT, L.K_AIM, L.FOV_ON_FOOT, L.FOV_AIM
+local CM_PER_IN = L.CM_PER_IN
 
---- The Options menu Mouse Sensitivity. Anything outside what the menu can
---- produce (a zeroed mock, a stray write) reads as the vanilla default.
+--- The Options menu Mouse Sensitivity; anything it cannot produce reads as
+--- the vanilla default (sensitivity.look accel).
 local function menuAccel()
     local ok, h = pcall(pad.getMouseSensitivity)
-    if ok and type(h) == 'number' and h >= 1 / 6400 and h <= 1 / 100 then
-        return h, true
-    end
-    return ACCEL_DEFAULT, false
+    return L.accel(ok and h or nil)
 end
 
-local function degPerCount(mul, k, fov)
-    return mul * k * (fov / 80) * menuAccel() * RAD2DEG
-end
-
-local function countsPer360(mul, k, fov)
-    local d = degPerCount(mul, k, fov)
-    if d <= 0 then return nil end
-    return 360 / d
-end
-
-local function inPer360(mul, dpi, k, fov)
-    local counts = countsPer360(mul, k, fov)
-    return counts and counts / dpi or nil
-end
-
-local function cs2Equivalent(mul)
-    return degPerCount(mul, K_ON_FOOT, FOV_ON_FOOT) / CS2_YAW
-end
-
-local function mainFromCs2(cs2)
-    return clampMain(cs2 * CS2_YAW / degPerCount(1, K_ON_FOOT, FOV_ON_FOOT))
-end
-
-local function mainFromCm(cm, dpi)
-    local counts = cm / CM_PER_IN * dpi
-    return clampMain((360 / counts) / degPerCount(1, K_ON_FOOT, FOV_ON_FOOT))
-end
+local function degPerCount(mul, k, fov) return L.degPerCount(mul, k, fov, menuAccel()) end
+local function countsPer360(mul, k, fov) return L.countsPer360(mul, k, fov, menuAccel()) end
+local function inPer360(mul, dpi, k, fov) return L.inPer360(mul, dpi, k, fov, menuAccel()) end
+local function cs2Equivalent(mul) return L.cs2Equivalent(mul, menuAccel()) end
+local function mainFromCs2(cs2) return L.mainFromCs2(cs2, menuAccel()) end
+local function mainFromCm(cm, dpi) return L.mainFromCm(cm, dpi, menuAccel()) end
 
 -- ---------------------------------------------------------------------------
 -- Config
@@ -320,17 +393,21 @@ local function updateMenuInteraction()
     menuInteractive[0] = holdCursor[0] or chatInputActive()
 end
 
-local DEFAULT_BINDS = hotkeysM.captureDefaults(Keybinds)
+local KEYBIND_ROWS = {
+    {key = 'Menu', label = 'Open settings', trigger = 'KeyPressed',
+     desc = 'Opens this window. Defaults to F6; /sens does the same.'},
+    {key = 'Look', label = 'Test look', trigger = 'KeyPressed',
+     desc = 'Releases the cursor so you can aim while this window stays open. Defaults to F7. Press again to recapture.'},
+}
 
-local function restoreDefaultKeybinds()
-    hotkeysM.restoreDefaults(Keybinds, DEFAULT_BINDS)
-end
+-- The bind set (akacross.hotkeys, UI-free): made before the load, so it holds
+-- the shipped chords. Menu's action is toggleMenu (keyFunctions, below).
+local bindSet = hotkeysM.set{binds = Keybinds, rows = KEYBIND_ROWS, menu = true, debounce = 0.25, log = log}
 
-local screenRes, mousePos, windows
+local screenRes, windows, app
 if hasUI then
     local sw, sh = getScreenResolution()
     screenRes = ui.imgui.ImVec2(sw, sh)
-    mousePos  = ui.imgui.ImVec2(0, 0)
     Windows = {
         positions = {Settings = ui.imgui.ImVec2(sw / 2, sh / 2)},
         states    = {Settings = ffi.new('bool[1]', false)},
@@ -354,19 +431,57 @@ local function readFile(path)
     return body
 end
 
+-- The release (akacross.updater): the offer-only update flow every mod shares -
+-- the check, the offer, /sens update, the update window, the "updated from X"
+-- notice. Its state is config/sensitivity/update.json; the UI half is akacross.update_ui.
+-- The in-game changelog (META-4), newest first: /sens version and the
+-- "updated to" notice read it. Player-facing lines only.
+local CHANGELOG = {
+    ["0.5.1"] = {
+        "A missing or damaged file is repaired from this version's own copy, never a newer one.",
+        "Settings save themselves two seconds after you stop changing them, and when the game closes.",
+        "Updates are offered, never installed on their own: Interface tab > Updates shows what an update would download, and /sens update installs it. Checking at startup is off by default.",
+        "Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; /perf shows what every akacross mod costs per frame.",
+        "A key you have just bound no longer fires on the same press that bound it.",
+        "Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).",
+        "/sens version shows this list.",
+    },
+}
+
+local release = updaterM.release{
+    changeLog = CHANGELOG,
+    label = 'Sensitivity', mod = MOD_ID, repo = REPO_URL, version = scriptVersion,
+    scriptPath = thisScriptRef.path, command = '/sens', log = log,
+    say = function(t) say(t) end,
+    toast = function(text, kind) if ui.notification then ui.notification.Notification(scriptName, text, kind or 'info', 8.0) end end,
+    reload = function() thisScriptRef:reload() end,
+}
+
 local cfg = configM.open('sens')
-cfg:register('settings', Settings)
-cfg:register('look', Look)
-cfg:register('weapons', Weapons)
-cfg:register('keybinds', Keybinds, {clear = hotkeysM.clearSaved})
-if hasUI then cfg:register('windows', Windows) end
+-- The ranges are what the menu can set; a hand-edited or 0.4.x file is
+-- clamped back inside them on load. Settings.schema (5) is the in-table
+-- version the legacy conversion below reads - the file layouts are
+-- akacross.config's (config/sens/layouts.txt).
+cfg:register('settings', Settings, {schema = {version = 1,
+    ranges = {uiScale = {UI_SCALE_MIN, UI_SCALE_MAX}, dpi = {DPI_MIN, DPI_MAX}}}})
+cfg:register('look', Look, {schema = {version = 1,
+    ranges = {main = {MAIN_MIN, MAIN_MAX}, ads = {RATIO_MIN, RATIO_MAX}, vehicle = {RATIO_MIN, RATIO_MAX}}}})
+cfg:register('weapons', Weapons, {schema = {version = 1, ranges = (function()
+    local r = {}
+    for _, wep in ipairs(WEAPONS) do r[wep.key] = {RATIO_MIN, RATIO_MAX} end
+    return r
+end)()}})
+cfg:register('keybinds', Keybinds, {clear = hotkeysM.clearSaved, schema = {version = 1}})
+if hasUI then cfg:register('windows', Windows, {schema = {version = 1}}) end
 
 -- Read before load(): cjc writes a missing file from the defaults.
 local hadLook = fileReadable(cfg.dir .. 'look.json')
 local settingsRaw = readFile(cfg.dir .. 'settings.json') or ''
 local fileHasSchema = settingsRaw:find('"schema"', 1, true) ~= nil
 
+release:register(cfg)   -- config/sensitivity/update.json
 cfg:load()
+cfg:autosave{quiet = 2000}
 
 if hasUI then Windows.states.Settings[0] = false end
 
@@ -387,8 +502,8 @@ do
             mul[key] = ffi.new('float[1]', 1.0)
             ticked[key] = ffi.new('bool[1]', false)
         end
-        legacy:register('multipliers', mul)
-        legacy:register('overrides', ticked)
+        legacy:register('multipliers', mul, {schema = false})
+        legacy:register('overrides', ticked, {schema = false})
         legacy:load('multipliers')
         if fileReadable(cfg.dir .. 'overrides.json') then legacy:load('overrides') end
 
@@ -438,7 +553,7 @@ do
         if src then
             applyLegacy(src)
             migratedFrom = from
-            log(("migrated %s to main %.3f, ADS x%.3f"):format(from, Look.main[0], Look.ads[0]))
+            log.info(("migrated %s to main %.3f, ADS x%.3f"):format(from, Look.main[0], Look.ads[0]))
         end
     end
 
@@ -446,122 +561,47 @@ do
     local droppedKeys = Settings.step ~= nil or Settings.span ~= nil
     Settings.step, Settings.span = nil, nil
 
-    local configSanitized = migratedFrom ~= nil or droppedKeys
-        or not fileHasSchema or Settings.schema[0] ~= 5
     Settings.schema[0] = 5
-
-    local function sanitize(cdata, value)
-        if cdata[0] == value then return end
-        cdata[0] = value
-        configSanitized = true
-    end
-
-    sanitize(Look.main, clampMain(Look.main[0]))
-    sanitize(Look.ads, clampRatio(Look.ads[0]))
-    sanitize(Look.vehicle, clampRatio(Look.vehicle[0]))
-    sanitize(Settings.uiScale, clampUiScale(Settings.uiScale[0]))
-    sanitize(Settings.dpi, clampDpi(Settings.dpi[0]))
-    for _, wep in ipairs(WEAPONS) do
-        sanitize(Weapons[wep.key], clampRatio(Weapons[wep.key][0]))
-    end
-    if configSanitized then cfg:save() end
+    -- The clamps are the registrations' ranges; whatever this block changed
+    -- is a pending edit the autosave writes once it settles.
+    if migratedFrom ~= nil or droppedKeys then cfg:touch() end
 end
 
-if hotkeysM.noneBound(Keybinds) then
-    restoreDefaultKeybinds()
-    cfg:save('keybinds')
-    L.warn("every keybind was empty on load; shipped chords restored")
-end
+-- A file in which every bind is empty gets the shipped chords back; one
+-- cleared by hand is left alone (akacross.hotkeys).
+bindSet:repair(cfg, 'keybinds')
 
-local cfgDirty = 0
-local function markDirty() cfgDirty = os.clock() end
-
-local function saveConfig()
-    cfgDirty = 0
-    cfg:save()
-end
-
-local function flushCfg()
-    if cfgDirty == 0 then return end
-    saveConfig()
-end
-
-local keybindWatch = {}
-for name, bind in pairs(Keybinds) do
-    local watch = {toggle = bind.Toggle[0], keys = {}, types = {}}
-    for i, value in ipairs(bind.Keys) do watch.keys[i] = value end
-    for i, value in ipairs(bind.Types) do watch.types[i] = value end
-    keybindWatch[name] = watch
-end
-
-local windowPosX = hasUI and Windows.positions.Settings.x or 0
-local windowPosY = hasUI and Windows.positions.Settings.y or 0
-
-local function watchConfigEdits()
-    local changed = false
-    for name, bind in pairs(Keybinds) do
-        local watch = keybindWatch[name]
-        local bindChanged = false
-        if watch.toggle ~= bind.Toggle[0]
-            or #watch.keys ~= #bind.Keys or #watch.types ~= #bind.Types then
-            bindChanged = true
-        else
-            for i = 1, #bind.Keys do
-                if watch.keys[i] ~= bind.Keys[i] then
-                    bindChanged = true
-                    break
-                end
-            end
-            if not bindChanged then
-                for i = 1, #bind.Types do
-                    if watch.types[i] ~= bind.Types[i] then
-                        bindChanged = true
-                        break
-                    end
-                end
-            end
-        end
-        if bindChanged then
-            changed = true
-            watch.toggle = bind.Toggle[0]
-            for i = #watch.keys, 1, -1 do watch.keys[i] = nil end
-            for i = #watch.types, 1, -1 do watch.types[i] = nil end
-            for i, value in ipairs(bind.Keys) do watch.keys[i] = value end
-            for i, value in ipairs(bind.Types) do watch.types[i] = value end
-        end
-    end
-    if hasUI then
-        local pos = Windows.positions.Settings
-        if pos.x ~= windowPosX or pos.y ~= windowPosY then
-            windowPosX, windowPosY = pos.x, pos.y
-            changed = true
-        end
-    end
-    if changed then markDirty() end
-end
+-- Every edit - a control, a rebind, a dragged window - is written two quiet
+-- seconds after it settles (cfg:autosave); markDirty only makes the next poll
+-- look at once. saveConfig is the explicit Save.
+local function markDirty() cfg:touch() end
+local function saveConfig() cfg:save() end
 
 -- ---------------------------------------------------------------------------
 -- Camera / weapon / aiming
 -- ---------------------------------------------------------------------------
 -- TheCamera is 0xB6F028; m_nActiveCam +0x59, m_aCams[3] +0x174, CCam 0x238.
-local CAM_ACTIVE = 0xB6F081
-local CAM_BASE   = 0xB6F19C
-local CAM_STRIDE = 0x238
-local CAM_MODE   = 0x0C  -- CCam::m_nMode, int16
-local CAM_FOV    = 0xB4  -- CCam::m_fFOV
-local CAM_YAW    = 0xBC  -- CCam::m_fHorizontalAngle
-local CAM_MIRROR = 0x8CC388 -- gCameraMode
-local MAX_CAMS   = 3
+-- One table rather than eight locals: the entry sits near Lua's 200-locals limit.
+local CAM = {
+    ACTIVE = 0xB6F081,
+    BASE   = 0xB6F19C,
+    STRIDE = 0x238,
+    MODE   = 0x0C,      -- CCam::m_nMode, int16
+    FOV    = 0xB4,      -- CCam::m_fFOV
+    YAW    = 0xBC,      -- CCam::m_fHorizontalAngle
+    MIRROR = 0x8CC388,  -- gCameraMode
+    MAX    = 3,
+}
 
 local function activeCam()
-    local index = ffi.cast('uint8_t*', CAM_ACTIVE)[0]
-    if index < MAX_CAMS then return CAM_BASE + index * CAM_STRIDE end
+    local index = ffi.cast('uint8_t*', CAM.ACTIVE)[0]
+    if index < CAM.MAX then return CAM.BASE + index * CAM.STRIDE end
 end
 
 local function readCameraMode()
     local cam = activeCam()
-    if cam then return ffi.cast('int16_t*', cam + CAM_MODE)[0] end
-    return ffi.cast('int32_t*', CAM_MIRROR)[0]
+    if cam then return ffi.cast('int16_t*', cam + CAM.MODE)[0] end
+    return ffi.cast('int32_t*', CAM.MIRROR)[0]
 end
 
 local function cameraMode()
@@ -575,7 +615,7 @@ local function cameraYawFov()
     local ok, yaw, fov = pcall(function()
         local cam = activeCam()
         if not cam then return nil end
-        return ffi.cast('float*', cam + CAM_YAW)[0], ffi.cast('float*', cam + CAM_FOV)[0]
+        return ffi.cast('float*', cam + CAM.YAW)[0], ffi.cast('float*', cam + CAM.FOV)[0]
     end)
     if ok then return yaw, fov end
 end
@@ -601,11 +641,8 @@ end
     RMB is not an aim, and drive-by aiming has its own camera (55).
 ]]
 local function isAiming(car)
-    local mode = cameraMode()
-    if mode and ADS_CAM[mode] then return true end
-    if car then return false end
     local ok, mouse = pcall(pad.getMouse)
-    return ok and mouse ~= nil and mouse.rmb ~= 0
+    return L.isAiming(cameraMode(), car, ok and mouse ~= nil and mouse.rmb ~= 0)
 end
 
 --[[
@@ -619,20 +656,11 @@ local function liveInfo()
     local ads = isAiming(car)
     local gun = heldWeapon()
     local wep = ads and WEAPON_BY_ID[gun] or nil
-    local main = Look.main[0]
-    local mul
-    if ads then
-        mul = main * Look.ads[0] * (wep and Weapons[wep.key][0] or 1)
-        info.kind = 'ads'
-    elseif car then
-        mul = main * Look.vehicle[0]
-        info.kind = 'vehicle'
-    else
-        mul = main
-        info.kind = 'main'
-    end
-    if not Settings.Enable[0] then mul = 1 end
-    info.mul = clampApplied(mul)
+    info.mul, info.kind = L.multiplier{
+        main = Look.main[0], ads = Look.ads[0], vehicle = Look.vehicle[0],
+        weapon = wep and Weapons[wep.key][0] or nil,
+        aiming = ads, inCar = car, enabled = Settings.Enable[0],
+    }
     info.gun = gun
     info.wep = wep
     return info
@@ -720,7 +748,7 @@ do
         else
             say("No prediction for this camera mode; measure on foot (4) or while aiming (53).", CLR_GREY)
         end
-        log(("measure: mode %d fov %.2f mul %.4f accel %.6f counts/360 %.1f predicted %s")
+        log.info(("measure: mode %d fov %.2f mul %.4f accel %.6f counts/360 %.1f predicted %s")
             :format(m.mode, m.fov, m.mul, (menuAccel()), counts, tostring(predicted)))
     end
 
@@ -843,8 +871,8 @@ local function copySettings()
         say("Copied sensitivity to clipboard.", CLR_GREEN)
         return true
     end
-    say("Clipboard unavailable. Settings printed to the log.", CLR_YELLOW)
-    print(("[%s] copy:\n%s"):format(shortName:upper(), text))
+    say("Clipboard unavailable. Settings written to logs\\akacross.log.", CLR_YELLOW)
+    log.info('copy:\n%s', text)
     return false
 end
 
@@ -929,15 +957,13 @@ local function showHelp()
     say("Hold 1 main, 2 ADS, 3 vehicle, 4 held gun, + arrows (Shift finer). F6 menu. F7 test look.")
 end
 
--- `/sens log [level|area]`: what reaches chat (akacross.log, through chat.helpers)
-local function logCommand(rest)
-    if not L.reply then say("Logging needs lib/akacross/log.lua.", CLR_YELLOW) return end
-    L.reply(rest, "/sens log", function(line) say(line) end)
-end
-
 local function dispatch(params)
-    local sub = tostring(params or ""):match("^%s*(%S*)"):lower()
-    if sub == "log" then logCommand(tostring(params):match("^%s*%S+%s*(.-)%s*$")) return end
+    params = params or ""
+    -- `/sens log [level|area]`: what reaches chat (akacross.log)
+    local logArgs = params:match('^%s*[Ll][Oo][Gg]%f[%A]%s*(.-)%s*$')
+    if logArgs then log.reply(logArgs, '/sens log') return end
+    if release:command(params) then return end   -- /sens update
+    local sub = tostring(params):match("^%s*(%S*)"):lower()
 
     if sub == "" then
         if hasUI then toggleMenu() else showStatus() end
@@ -979,21 +1005,10 @@ local keyFunctions = {
     Look = toggleLook,
 }
 
-local pollKeybinds = hotkeysM.poller(Keybinds, keyFunctions, {
-    debounce = 0.25,
-    allow = function()
-        return not (ui.keybindsM and ui.keybindsM.isCapturing()) and not inputBusy()
-    end,
-    report = function(name, err)
-        L.error("bind %s error: %s", name, tostring(err))
-    end,
-})
 
 -- ---------------------------------------------------------------------------
 -- Settings window
 -- ---------------------------------------------------------------------------
-local uiScaleDirty = false
-
 if hasUI then
     local imgui = ui.imgui
     local scaleM, windowM, cursorM, styleM = ui.scaleM, ui.windowM, ui.cursorM, ui.styleM
@@ -1005,54 +1020,46 @@ if hasUI then
     local ACCENT     = {0x3A / 255, 0xCF / 255, 0xDE / 255}
     local ACCENT_DIM = {0x1C / 255, 0x6E / 255, 0x78 / 255}
 
-    local UI_FONT_PX = 14.0
-    local fontPaths = {
-        getWorkingDirectory() .. '\\resource\\fonts\\SamsungSans-Medium.ttf',
-        getFolderPath(0x14) .. '\\trebucbd.ttf',
+    -- The shared title bar plus one action: "test look" releases the cursor.
+    local titleAction = {
+        id = 'look',
+        icon = 'L',
+        onClick = toggleLook,
     }
-    local fontDefaultPath
-    local fontAtlas = ui.fontAtlasM.new{
-        imgui = imgui,
-        scale = scaleM,
-        label = shortName:upper(),
-        ready = function() return fontDefaultPath ~= nil end,
-        build = function(fonts)
-            fonts:AddFontFromFileTTF(fontDefaultPath, scaleM.font(UI_FONT_PX))
+    local titleBarOpts = {
+        closeTip = 'Close (ESC)',
+        onClose = function() Windows.states.Settings[0] = false end,
+        actions = {titleAction},
+    }
+
+    -- The UI half every mod shares (akacross.app): the menu face with icons,
+    -- the theme, the scale commit, the frame and its cursor/layer wiring.
+    app = ui.appM.new{
+        imgui = imgui, scale = scaleM, style = styleM, window = windowM, cursor = cursorM,
+        notification = notification, fontAtlas = ui.fontAtlasM, icons = ui.uiM, imguiF = imguiF,
+        name = scriptName, label = shortName:upper(), log = log,
+        alive = function() return not terminating end,
+        accent = ACCENT, accentDim = ACCENT_DIM, uiScale = Settings.uiScale,
+        screenRes = screenRes,
+        guards = {spawned = false, chatInput = false},
+        titleBar = function(name, title)
+            local e = windows and windows:get(name)
+            if not e then return end
+            local h = e.titlebarHeight and e.titlebarHeight[0]
+            titleBarOpts.title = title
+            titleBarOpts.color = app.titlebarFill
+            titleBarOpts.scaledHeight = (h and h > 0) and h or nil
+            titleAction.tip = holdCursor[0]
+                and 'Test look - release the cursor (F7)'
+                or 'Recapture the cursor (F7)'
+            titleAction.lit = not holdCursor[0]
+            styleM.titleBar(titleBarOpts)
         end,
+        beforeFrame = function() updateMenuInteraction() end,
     }
-
-    local function rebuildFontAtlas()
-        return fontAtlas:rebuild()
-    end
-
-    local function commitUIScale()
-        Settings.uiScale[0] = clampUiScale(Settings.uiScale[0])
-        scaleM.recompute(Settings.uiScale[0])
-        rebuildFontAtlas()
-        styleM.apply(ACCENT, ACCENT_DIM)
-        if windows then windows:buildSizes() end
-    end
-
-    imgui.OnInitialize(function()
-        imgui.GetIO().IniFilename = nil
-        scaleM.recompute(Settings.uiScale[0])
-        local okDpi, dpi = pcall(function() return imgui.GetDpiScale() end)
-        scaleM.setDpi(okDpi and dpi or 1.0)
-        fontAtlas:seed()
-        imgui.GetIO().FontGlobalScale = 1.0
-        fontDefaultPath = ui.fontAtlasM.firstExisting(fontPaths)
-        rebuildFontAtlas()
-        styleM.apply(ACCENT, ACCENT_DIM)
-    end)
+    windows = app.windows
 
     local accentVec  = imgui.ImVec4(ACCENT[1], ACCENT[2], ACCENT[3], 1)
-
-    local KEYBIND_ROWS = {
-        {key = 'Menu', label = 'Open settings', trigger = 'KeyPressed',
-         desc = 'Opens this window. Defaults to F6; /sens does the same.'},
-        {key = 'Look', label = 'Test look', trigger = 'KeyPressed',
-         desc = 'Releases the cursor so you can aim while this window stays open. Defaults to F7. Press again to recapture.'},
-    }
 
     -- style.card callbacks run every frame, so only rebuild their strings when
     -- the live state actually changes.
@@ -1416,7 +1423,7 @@ if hasUI then
         uiScale = Settings.uiScale,
         onApply = function()
             markDirty()
-            uiScaleDirty = true
+            app:requestScale()
         end,
         scaleTooltip = "Size of the sensitivity settings window and its text, on top of automatic resolution and DPI scaling.",
         factors = {
@@ -1431,6 +1438,7 @@ if hasUI then
     local function drawInterface()
         INTERFACE_OPTS.uiScale = Settings.uiScale
         ui.interfaceM.render(INTERFACE_OPTS)
+        ui.updateUiM.section(release)
     end
 
     local function drawAbout()
@@ -1451,19 +1459,6 @@ if hasUI then
         imgui.TextDisabled("/sens measure counts a real 360 turn in game.")
     end
 
-    local TITLEBAR_FILL = imgui.ImVec4(0x1A / 255, 0x20 / 255, 0x29 / 255, 1.0)
-    local titleAction = {
-        id = 'look',
-        icon = 'L',
-        onClick = toggleLook,
-    }
-    local titleBarOpts = {
-        color = TITLEBAR_FILL,
-        closeTip = 'Close (ESC)',
-        onClose = function() Windows.states.Settings[0] = false end,
-        actions = {titleAction},
-    }
-
     local function rebindWindowConfig()
         if not windows then return end
         local entry = windows:get('sensitivity')
@@ -1472,23 +1467,6 @@ if hasUI then
             entry.open = Windows.states.Settings
         end
     end
-
-    windows = windowM.new{
-        screenRes = screenRes,
-        mousePos = mousePos,
-        onTitleBar = function(name, title)
-            local e = windows and windows:get(name)
-            if not e then return end
-            local h = e.titlebarHeight and e.titlebarHeight[0]
-            titleBarOpts.title = title
-            titleBarOpts.scaledHeight = (h and h > 0) and h or nil
-            titleAction.tip = holdCursor[0]
-                and 'Test look - release the cursor (F7)'
-                or 'Recapture the cursor (F7)'
-            titleAction.lit = not holdCursor[0]
-            styleM.titleBar(titleBarOpts)
-        end,
-    }
 
     windows:add('sensitivity', {
         open = Windows.states.Settings,
@@ -1515,7 +1493,6 @@ if hasUI then
         onClose = function()
             holdCursor[0] = true
             dpiPending = nil
-            ui.keybindsM.cancel()
             saveConfig()
         end,
         sizer = function(size)
@@ -1525,6 +1502,7 @@ if hasUI then
         end,
         draw = function()
             styleM.card(CARD)
+            ui.updateUiM.banner(release)
 
             if imgui.BeginTabBar("##sensTabs") then
                 if imgui.BeginTabItem("Look") then
@@ -1536,7 +1514,7 @@ if hasUI then
                 end
                 if imgui.BeginTabItem("Keybinds") then
                     if imgui.BeginChild("##sensBindBody", bodySize(), false) then
-                        ui.keybindsM.render(Keybinds, KEYBIND_ROWS)
+                        bindSet:render()
                     end
                     imgui.EndChild()
                     imgui.EndTabItem()
@@ -1567,8 +1545,7 @@ if hasUI then
                 local keptX = Windows.positions.Settings.x
                 local keptY = Windows.positions.Settings.y
                 cfg:reset()
-                restoreDefaultKeybinds()
-                ui.keybindsM.cancel()
+                bindSet:reset()   -- cjc cannot reset binds; the set restores its own
                 ui.interfaceM.resync(Settings.uiScale)
                 rebindWindowConfig()
                 local pos = Windows.positions.Settings
@@ -1576,8 +1553,7 @@ if hasUI then
                 Windows.states.Settings[0] = true
                 Settings.schema[0] = 5
                 dpiPending = nil
-                uiScaleDirty = true
-                windows:buildSizes()
+                app:requestScale()
                 saveConfig()
                 notification.Notification(scriptName, "Settings reset to defaults.", "warn", 6.0)
             end
@@ -1586,38 +1562,23 @@ if hasUI then
         end,
     })
 
-    windows:buildSizes()
-    scaleM.onRebuild(function() windows:buildSizes() end)
-
-    local mainFrame = imgui.OnFrame(function() return not terminating end,
-    function()
-        updateMenuInteraction()
-        if uiScaleDirty then
-            uiScaleDirty = false
-            commitUIScale()
-        end
-    end,
-    function()
-        mousePos.x, mousePos.y = getCursorPos()
-        notification.RenderNotifications()
-        windows:render()
-        notification.RenderModalNotifications()
-    end)
-
-    cursorM.setup{guards = {spawned = false, chatInput = false}}
-    cursorM.attach(mainFrame)
-    windows:attachCursor(cursorM, scriptName)
-    windows:attachLayers(scriptName)
-    notification.AttachCursor(cursorM, scriptName)
+    ui.updateUiM.attach(release, app)
+    app:start()
 end
 
 -- ---------------------------------------------------------------------------
 -- Lifecycle
 -- ---------------------------------------------------------------------------
 function main()
-    if type(isSampLoaded) == 'function' and isSampLoaded() then
+    -- the game-only half runs without SA-MP; the SA-MP half needs SAMPFUNCS
+    -- (and CLEO, for its opcodes) - the SA-MP API is SAMPFUNCS'
+    if type(isSampLoaded) == 'function' and isSampLoaded() and not isSampfuncsLoaded() then
+        log.error('SAMPFUNCS (with CLEO) is required for the SA-MP half - chat commands are off')
+    end
+    if type(isSampLoaded) == 'function' and isSampLoaded() and isSampfuncsLoaded() then
         while not isSampAvailable() do wait(100) end
-        sampRegisterChatCommand("sens", dispatch)
+        release:start()   -- the post-update notice, then the startup check when turned on
+        cmdM.register("sens", dispatch)
         say(("v%s loaded - %s. Type {6BB6E8}/sens help{FFFFFF} for commands."):format(
             scriptVersion, Settings.Enable[0] and "look scaling on" or "currently disabled"), CLR_BLUE)
         if migratedFrom then
@@ -1625,34 +1586,30 @@ function main()
                 :format(Look.main[0], Look.ads[0]), CLR_GREEN)
         end
     end
-    log(("ready - /sens%s"):format(hasUI and " (settings window available)" or " (no UI libraries)"))
+    log.info(("ready - /sens%s"):format(hasUI and " (settings window available)" or " (no UI libraries)"))
+    -- a config file the schema had to reset was backed up first; say where
+    for _, note in ipairs(cfg:notes()) do say(note, CLR_YELLOW) end
 
     -- moondev screenshot helper opens Windows.states.Settings; keep the loop
     -- pumping so the first frame is a real menu, not a blank clear.
     while true do
         wait(0)
+        cfg:poll(getGameTimer())
         local now = os.clock()
-        pollKeybinds()
-        watchConfigEdits()
+        bindSet:poll(keyFunctions)
         applyMouse()
         pollMeasure(now)
         pollAdjust(now)
-        if cfgDirty ~= 0 and now - cfgDirty > 0.4 then flushCfg() end
     end
 end
 
 function onWindowMessage(msg, wparam, lparam)
     if not hasUI then return end
+    -- An armed rebind takes the key first (Escape included: it cancels the
+    -- rebind rather than closing the menu).
+    if bindSet:message(msg, wparam) then return end
     if ui.windowM.escapeKey(msg, wparam, lparam) then return end
     if msg == 256 or msg == 260 then
-        if type(checkChatDialogScoreboardConsolePause) == 'function'
-            and not checkChatDialogScoreboardConsolePause(true, true, false, true, false) then
-            return
-        end
-        if ui.keybindsM.captureMessage(msg, wparam) then
-            consumeWindowMessage(true, false)
-            return
-        end
         -- While the menu is up, don't let GTA also handle the test-look key.
         if Windows.states.Settings[0] then
             local look = Keybinds.Look
@@ -1666,5 +1623,6 @@ end
 function onScriptTerminate(script, quitGame)
     if script ~= thisScriptRef then return end
     terminating = true
-    pcall(saveConfig)
+    pcall(cmdM.release, quitGame)   -- our chat commands; none while the game quits
+    pcall(function() cfg:flush() end)   -- file I/O, safe on quit too
 end
