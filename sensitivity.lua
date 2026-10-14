@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.1")
+script_version("0.5.2")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/sensitivity")
 
@@ -117,7 +117,7 @@ local OWN_FILES = {
     'akacross/hotkeys.lua', 'akacross/imgui_funcs.lua', 'akacross/interface.lua',
     'akacross/keybinds.lua', 'akacross/log.lua', 'akacross/notifications.lua',
     'akacross/overlay_client.lua', 'akacross/pad.lua', 'akacross/scale.lua', 'akacross/style.lua',
-    'akacross/window.lua',
+    'akacross/window.lua', 'akacross/omp_browser.lua',
     'akacross/app.lua', 'akacross/fonts.lua', 'akacross/ui.lua',
     'akacross/update_ui.lua', 'akacross/updater.lua',
     'akacross/commands.lua',
@@ -437,6 +437,9 @@ end
 -- The in-game changelog (META-4), newest first: /sens version and the
 -- "updated to" notice read it. Player-facing lines only.
 local CHANGELOG = {
+    ["0.5.2"] = {
+        "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
+    },
     ["0.5.1"] = {
         "A missing or damaged file is repaired from this version's own copy, never a newer one.",
         "Settings save themselves two seconds after you stop changing them, and when the game closes.",
