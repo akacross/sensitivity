@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.2")
+script_version("0.5.3")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/sensitivity")
 
@@ -437,6 +437,9 @@ end
 -- The in-game changelog (META-4), newest first: /sens version and the
 -- "updated to" notice read it. Player-facing lines only.
 local CHANGELOG = {
+    ["0.5.3"] = {
+        "Hides under open.mp's in-game server browser (F9) again with open.mp launcher 1.7, whose updated client it did not recognise.",
+    },
     ["0.5.2"] = {
         "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
     },

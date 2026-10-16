@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3
+
+Shared-runtime catch-up: sensitivity stays out of the way of open.mp launcher 1.7's in-game server browser too.
+
+- **Hidden while open.mp's in-game server browser (F9) is open, with open.mp launcher 1.7 too.** The launcher's updated client was not recognised, so sensitivity drew over the browser again. Without open.mp nothing changes.
+
 ## 0.5.2
 
 Shared-runtime catch-up: sensitivity stays out of the way of open.mp's in-game server browser.
