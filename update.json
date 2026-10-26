@@ -1,10 +1,10 @@
 {
-    "version": "0.5.3",
-    "lastversion": "0.5.2",
+    "version": "0.5.4",
+    "lastversion": "0.5.3",
     "updatedBy": "akacross",
-    "date": "10/16/26",
-    "time": "06:56",
-    "timestamp": 1792148212,
+    "date": "10/26/26",
+    "time": "17:38",
+    "timestamp": 1793050683,
     "modules": {
         "entry": "sensitivity.lua",
         "entrySha256": "d5b9e91acb0f93ddab12e8767c7d8706c9c59bf56f7e90966e70ab5954c7f4fe",
