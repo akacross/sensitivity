@@ -1,23 +1,18 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 --[[
-    sensitivity.look - the maths of one look sensitivity, with no game in it.
-
-    What the entry used to carry as forty locals: the ranges and clamps, the
-    camera formula (degrees per mouse count), the cm/360 and CS2 conversions,
-    the aim-camera set, and which multiplier applies to a frame. The one input
-    that comes from the game - the Options menu's mouse acceleration - is a
-    parameter, so all of it runs under plain luajit (TEST-2:
+    sensitivity.look - the maths of one look sensitivity, with no game in it:
+    ranges and clamps, the camera formula, the cm/360 and CS2 conversions, the
+    aim-camera set and which multiplier applies. The game's input (the menu's
+    mouse acceleration) is a parameter, so it runs under plain luajit (TEST-2:
     lib/sensitivity/test/sensitivity_test.lua).
 
-    THE FORMULA. GTA turns the camera by
+    GTA turns the camera by
         delta * accel * k * (fov / 80)   radians per count
-    with accel the menu's Mouse Sensitivity (CMenuManager, 0.0025 by default),
-    k 2.5 for the on-foot follow camera and for aiming (FollowPed_SA,
-    AimWeapon), and fov the active camera's. The mod multiplies `delta`, so a
-    multiplier m gives m times that.
+    with accel the menu's Mouse Sensitivity (0.0025 by default), k 2.5 on foot
+    and aiming, and fov the active camera's. The mod multiplies `delta`.
 ]]
 
-local M = { _VERSION = '0.1.0' }
+local M = { _VERSION = '0.1.1' }
 
 -- Hard ranges: typed values may go this far; the sliders cover less.
 M.MAIN_MIN,  M.MAIN_MAX  = 0.001, 10.00

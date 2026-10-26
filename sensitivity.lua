@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.3")
+script_version("0.5.4")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/sensitivity")
 
@@ -10,63 +10,23 @@ script_url("https://gitlab.com/akacross/sensitivity")
 do local ok, perf = pcall(require, 'akacross.perf'); if ok then perf.setup{env = getfenv(1)} end end
 
 --[[
-    sensitivity - one main look sensitivity, and multipliers on top of it.
+    sensitivity - one main look sensitivity, and multipliers on top of it
+    (schema 5):
 
-    THE MODEL (schema 5)
-    --------------------
         on foot   main
         vehicle   main x Vehicle
         aiming    main x ADS x Weapon[held gun]
 
-    main 1.00 is the game's own speed at whatever the Options menu Mouse
-    Sensitivity is set to. Every multiplier defaults to 1.00, so a weapon at
-    1.00 aims exactly like ADS, and ADS 1.00 turns exactly like walking. This
-    is the Counter-Strike 2 shape (sensitivity x zoom_sensitivity_ratio).
+    main 1.00 is the game's own speed at the Options menu's Mouse Sensitivity;
+    every multiplier defaults to 1.00 (the CS2 shape: sensitivity x
+    zoom_sensitivity_ratio).
 
-    0.4.x stored Normal and Aiming as independent speeds and per-gun values as
-    ticked overrides; schema 5 converts those to ratios on load so the speed
-    you felt is the speed you keep. The old files are left in place, so
-    downgrading still works.
-
-    HOW IT IS APPLIED
-    -----------------
     akacross.pad.scaleMouseDelta multiplies this frame's raw mouse counts in
     CPad::NewMouseControllerState (0xB73418) before TheCamera.Process reads
-    them. Linear, live, and nothing persists: the Options pair at
-    0xB6EC18 / 0xB6EC1C is never written, so gta_sa.set is never touched.
-
-    CAMERA MATH (cm/360)
-    --------------------
-    Every mouse-driven camera adds, per raw DirectInput count (CPad::UpdateMouse
-    0x53F3C0 copies DIMOUSESTATE2.lX as-is, gta-reversed Pad.cpp):
-
-        yaw radians per count = k * (FOV / 80) * CCamera::m_fMouseAccelHorzntl
-
-    m_fMouseAccelHorzntl is 0xB6EC1C, 0.0025 by default (MenuManager.cpp), and
-    the menu slider keeps it between 1/3200 and 1/200. k and FOV per camera,
-    read from gta_sa.exe 1.0 US because gta-reversed has not reversed these
-    functions yet (CCam offsets: m_fFOV +0xB4, m_fHorizontalAngle +0xBC):
-
-        Process_FollowPed_SA  0x522D40  on foot    k = 2.5 (0x8631B0 = -2.5),
-                                                   FOV/80 via 0x85A5C4 = 0.0125,
-                                                   FOV settles at 70 (0x428C0000)
-        Process_AimWeapon     0x521500  aiming     k = 2.5, FOV 70; AK/M4 use
-                                                   0x8CC4B4 = 50, country rifle
-                                                   uses 0x8CC4B8 = 35
-        Process_M16_1stPerson 0x5105C0  scopes     k = 3.0 (0x859024), FOV
-                                                   follows the zoom
-        Process_FollowCar_SA  0x5245B0  vehicles   k = 2.0 (0x858B18), then
-                                                   smoothed and auto-centred,
-                                                   so no cm/360 is shown for it
-
-    At the defaults (0.0025, FOV 70) that is 0.3133 degrees per count: main
-    1.00 is 3.65 cm/360 at 800 DPI. CS2 turns 0.022 degrees per count per
-    unit of sensitivity (m_yaw), which gives the CS2 conversion.
-
-    /sens measure checks the formula in the real game: it counts raw mouse
-    counts against the camera's own angle across a full turn.
-
-    Config lives in config/sens/.
+    them. The Options pair at 0xB6EC18 / 0xB6EC1C is never written, so
+    gta_sa.set is untouched. The per-camera formula and addresses (cm/360,
+    CS2) are in docs/SENSITIVITY.md; /sens measure checks them in game.
+    Config in config/sens/.
 ]]
 
 local thisScriptRef = thisScript()
@@ -107,120 +67,107 @@ local DEPENDENCIES = {
     {name = 'akacross.ui',            var = 'uiM', required = false},
 }
 
--- Self-heal list: every file of the release closure that is ours to serve,
--- fetched by deps when absent (lib/akacross/test/entry_check.lua checks it is
--- complete). Third-party libraries are not ours to redistribute and stay out.
--- Not DEPENDENCIES, whose order is the require sequence.
-local OWN_FILES = {
-    'akacross/carbJsonConfig.lua', 'akacross/chat.lua', 'akacross/config.lua',
-    'akacross/cursor.lua', 'akacross/deps.lua', 'akacross/font_atlas.lua', 'akacross/hash.lua',
-    'akacross/hotkeys.lua', 'akacross/imgui_funcs.lua', 'akacross/interface.lua',
-    'akacross/keybinds.lua', 'akacross/log.lua', 'akacross/notifications.lua',
-    'akacross/overlay_client.lua', 'akacross/pad.lua', 'akacross/scale.lua', 'akacross/style.lua',
-    'akacross/window.lua', 'akacross/omp_browser.lua',
-    'akacross/app.lua', 'akacross/fonts.lua', 'akacross/ui.lua',
-    'akacross/update_ui.lua', 'akacross/updater.lua',
-    'akacross/commands.lua',
-    'akacross/perf.lua', 'akacross/perf_host.lua',   -- /perf, every mod at once
-    'sensitivity/look.lua',
-}
-
 -- ---------------------------------------------------------------------------
 -- Bootstrap (BOOT-2/3): the same bytes in every mod - only the identity locals
--- (MOD_ID, REPO_URL, RELEASE_REF), DEPENDENCIES and OWN_FILES above it differ.
+-- (MOD_ID, REPO_URL, RELEASE_REF) and DEPENDENCIES above it differ. All it can
+-- leave to the shared runtime is deps.boot (sync this release's manifest,
+-- repair, load); what stays here fetches lib/akacross/deps.lua itself when it
+-- is missing or too old to boot. Natives only: it repairs what it would import.
 -- lib/akacross/test/entry_check.lua fails any entry whose copy has drifted.
 -- ---------------------------------------------------------------------------
-
--- Pinned to THIS release's tag, never a branch. A repair restores the bytes the
--- installed version shipped; fetching a missing file from main would install
--- newer code nobody asked for, which is an update - and updates are offered,
--- never pushed.
-local LIB_URL = REPO_URL .. '/-/raw/' .. RELEASE_REF .. '/lib/'
-
--- Stage zero: fetch deps.lua itself when it is the file that is missing or too
--- old to run deps.prepare. Natives only - it repairs the thing it would import.
 local function bootstrapDeps()
-    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then
-        return false
-    end
-    local path = getWorkingDirectory() .. '\\lib\\akacross\\deps.lua'
-    local probe = io.open(path, 'rb')
-    local text = probe and probe:read('*a') or ''
-    if probe then probe:close() end
-    if text:find('function deps.prepare', 1, true) then return false end
-    if #text > 0 then
-        -- an old copy is replaced at most once per version: a tag still
-        -- serving it must not be refetched every launch
-        local markerDir = getWorkingDirectory() .. '\\config\\' .. MOD_ID
-        local mf = io.open(markerDir .. '\\.depsboot', 'rb')
-        local seen = mf and mf:read('*a')
-        if mf then mf:close() end
-        if seen == scriptVersion then return false end
-        createDirectory(markerDir)
-        mf = io.open(markerDir .. '\\.depsboot', 'wb')
-        if mf then mf:write(scriptVersion); mf:close() end
-    end
+    if type(lua_thread) ~= 'table' or type(downloadUrlToFile) ~= 'function' then return false end
+    local wd = getWorkingDirectory()
+    local path = wd .. '\\lib\\akacross\\deps.lua'
+    local f = io.open(path, 'rb')
+    local text = f and f:read('*a') or ''
+    if f then f:close() end
+    if text:find('function deps.boot', 1, true) then return false end
 
-    print('[' .. shortName:upper() .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing') .. ' - fetching it, then repairing the rest')
-    createDirectory(getWorkingDirectory() .. '\\lib')
-    createDirectory(getWorkingDirectory() .. '\\lib\\akacross')
-    local staging = path .. '.new'
-    os.remove(staging)
-    downloadUrlToFile(LIB_URL .. 'akacross/deps.lua', staging, function(_, status)
-        if status == 6 then
+    -- this release's manifest, for THIS version only: it names deps.lua's URL
+    -- (the shared runtime's tag the release was built with)
+    local function manifestAt(file)
+        local h = io.open(file, 'rb')
+        local chunk = h and loadstring(h:read('*a') or '')
+        if h then h:close() end
+        if not chunk then return nil end
+        local ok, m = pcall(setfenv(chunk, {}))
+        return ok and type(m) == 'table' and m.version == scriptVersion and type(m.files) == 'table' and m or nil
+    end
+    -- download, prove it, install, reload
+    local function fetch(url, target, proven)
+        local staging = target .. '.new'
+        createDirectory(target:match('^(.*)\\'))
+        os.remove(staging)
+        downloadUrlToFile(url, staging, function(_, status)
+            if status ~= 6 then return end
             lua_thread.create(function()
                 wait(750)   -- status 6 fires before the handle closes
-                if not loadfile(staging) then os.remove(staging) return end
-                os.remove(path)
-                if not os.rename(staging, path) then
+                if not proven(staging) then os.remove(staging) return end
+                os.remove(target)
+                if not os.rename(staging, target) then
                     -- Wine/Windows: rename fails while any handle is open
                     local src = io.open(staging, 'rb')
-                    local dst = src and io.open(path, 'wb')
+                    local dst = src and io.open(target, 'wb')
                     if dst then dst:write(src:read('*a')); dst:close() end
                     if src then src:close() end
                     os.remove(staging)
                 end
                 thisScriptRef:reload()
             end)
-        end
-    end)
+        end)
+    end
+
+    local say = '[' .. shortName:upper() .. '] lib/akacross/deps.lua is ' .. (#text > 0 and 'too old' or 'missing')
+    local manifestPath = wd .. '\\lib\\' .. MOD_ID .. '\\manifest.lua'
+    local m = manifestAt(manifestPath)
+    if not m then
+        print(say .. " - fetching this release's manifest to find it")
+        fetch(REPO_URL .. '/-/raw/' .. RELEASE_REF .. '/lib/' .. MOD_ID .. '/manifest.lua', manifestPath, manifestAt)
+        return true
+    end
+    local spec = m.files['akacross/deps.lua']
+    local url = type(spec) == 'table' and type(spec.url) == 'string' and spec.url:find('^https://') and spec.url
+    if not url then return false end
+    if #text > 0 then
+        -- an old copy is replaced at most once per version: a tag still
+        -- serving it must not be refetched every launch
+        local marker = wd .. '\\config\\' .. MOD_ID .. '\\.depsboot'
+        local mf = io.open(marker, 'rb')
+        local seen = mf and mf:read('*a')
+        if mf then mf:close() end
+        if seen == scriptVersion then return false end
+        createDirectory(wd .. '\\config\\' .. MOD_ID)
+        mf = io.open(marker, 'wb')
+        if mf then mf:write(scriptVersion); mf:close() end
+    end
+    print(say .. ' - fetching it, then repairing the rest')
+    fetch(url, path, function(file) return loadfile(file) ~= nil end)
     return true
 end
-
 if bootstrapDeps() then
     function main() wait(-1) end
     return
 end
 
--- Everything after stage zero is deps.prepare: sync against this release's
--- manifest (fetched once when absent), self-heal missing files, then load
--- DEPENDENCIES in order. `repairing` means a download is under way and the
--- script reloads when it lands, so this instance parks.
+-- deps.boot: sync against this release's manifest (fetched once when absent),
+-- repair what is missing, then load DEPENDENCIES in order. `repairing` means a
+-- download is under way and the script reloads when it lands, so this
+-- instance parks; a failed load has printed what is missing and installed a
+-- main() that repeats it in chat - a module cannot end the chunk that called it.
 local okDeps, deps = pcall(require, 'akacross.deps')
-if not (okDeps and type(deps) == 'table' and deps.prepare) then
+if not (okDeps and type(deps) == 'table' and deps.boot) then
     print('[' .. shortName:upper() .. '] cannot start - lib/akacross/deps.lua is unavailable')
     return
 end
-local modules, depReport, repairing = deps.prepare{
-    label        = shortName:upper(),
-    mod          = MOD_ID,
-    version      = scriptVersion,
-    manifestUrls = {   -- this version's manifest only; deps rejects any other version
-        LIB_URL .. MOD_ID .. '/manifest.lua',
-    },
-    files        = OWN_FILES,
-    baseUrl      = LIB_URL,
-    markerDir    = getWorkingDirectory() .. '\\config\\' .. MOD_ID,
-    reinstallUrl = REPO_URL .. '/-/releases',
-    reload       = function() thisScriptRef:reload() end,
-    dependencies = DEPENDENCIES,
+local modules, depReport, repairing = deps.boot{
+    mod = MOD_ID, repo = REPO_URL, ref = RELEASE_REF, version = scriptVersion,
+    label = shortName:upper(), script = thisScriptRef, dependencies = DEPENDENCIES,
 }
 if repairing then
     function main() wait(-1) end
     return
 end
--- deps.load has already printed what is missing and installed a main() that
--- repeats it in chat; a module cannot abort the chunk that required it.
 if not depReport.ok then return end
 
 local ffi      = modules.ffi
@@ -258,12 +205,9 @@ local say = chatM.helpers(scriptName, shortName)
 -- ---------------------------------------------------------------------------
 -- Weapons / ranges
 -- ---------------------------------------------------------------------------
---[[
-    One multiplier per gun, on top of ADS. fov is the aim camera's FOV for
-    that gun (Process_AimWeapon); the game already turns slower on a narrower
-    FOV, which the cm/360 readout includes. The sniper aims through the scope
-    camera, whose FOV follows the zoom, so it has no fixed cm/360.
-]]
+-- One multiplier per gun, on top of ADS. fov is that gun's aim-camera FOV
+-- (Process_AimWeapon), which the cm/360 readout includes; the sniper's scope
+-- FOV follows the zoom, so it has no fixed cm/360.
 local WEAPON_CLASSES = {
     {name = 'Pistols', weapons = {
         {key = 'pistol',   id = 22, name = '9mm Pistol'},
@@ -312,9 +256,8 @@ local LEGACY_GROUPS = {
 }
 local LEGACY_ORDER = {'sniper', 'deagle', 'shotgun', 'ar', 'smg', 'sawn'}
 
--- The look maths - ranges, clamps, the camera formula, the cm/360 and CS2
--- conversions, the aim cameras, which row applies - are sensitivity.look's
--- (host-tested). Only the slider tracks and the menu read stay here.
+-- The look maths are sensitivity.look's (host-tested); only the slider tracks
+-- and the menu read stay here.
 local L = lookM
 
 -- Slider track ranges are what a drag covers; typed values may go to the hard
@@ -372,14 +315,13 @@ for _, wep in ipairs(WEAPONS) do Weapons[wep.key] = ffi.new('float[1]', 1.00) en
 
 Keybinds = {
     Menu = {Toggle = ffi.new('bool[1]', true), Keys = {VK_F6}, Types = {'KeyPressed'}},
-    -- Releases akacross.cursor while the menu stays open, so you can feel
-    -- the live multiplier without closing the panel. Recapture with the
-    -- same key, or by closing and reopening.
+    -- releases akacross.cursor with the menu open, to feel the live
+    -- multiplier; the same key recaptures
     Look = {Toggle = ffi.new('bool[1]', true), Keys = {VK_F7}, Types = {'KeyPressed'}},
 }
 
--- Test-look normally yields both capabilities to GTA. Chat temporarily takes
--- them back so the open panel does not become inert while the user is typing.
+-- Test-look yields both capabilities to GTA; chat takes them back so the panel
+-- stays usable while typing.
 local holdCursor = ffi.new('bool[1]', true)
 local menuInteractive = ffi.new('bool[1]', true)
 
@@ -431,31 +373,10 @@ local function readFile(path)
     return body
 end
 
--- The release (akacross.updater): the offer-only update flow every mod shares -
--- the check, the offer, /sens update, the update window, the "updated from X"
--- notice. Its state is config/sensitivity/update.json; the UI half is akacross.update_ui.
--- The in-game changelog (META-4), newest first: /sens version and the
--- "updated to" notice read it. Player-facing lines only.
-local CHANGELOG = {
-    ["0.5.3"] = {
-        "Hides under open.mp's in-game server browser (F9) again with open.mp launcher 1.7, whose updated client it did not recognise.",
-    },
-    ["0.5.2"] = {
-        "Hidden while open.mp's in-game server browser (F9) is open, so nothing draws over it; it comes back when the browser closes.",
-    },
-    ["0.5.1"] = {
-        "A missing or damaged file is repaired from this version's own copy, never a newer one.",
-        "Settings save themselves two seconds after you stop changing them, and when the game closes.",
-        "Updates are offered, never installed on their own: Interface tab > Updates shows what an update would download, and /sens update installs it. Checking at startup is off by default.",
-        "Menus and on-screen panels redraw only when something changes or you use them, which leaves more frames for the game; /perf shows what every akacross mod costs per frame.",
-        "A key you have just bound no longer fires on the same press that bound it.",
-        "Closing the game no longer releases graphics objects into a device that is shutting down (a crash on exit).",
-        "/sens version shows this list.",
-    },
-}
+-- The release (akacross.updater): check, offer, /sens update, the update window
+-- and notice. State in config/sensitivity/update.json.
 
 local release = updaterM.release{
-    changeLog = CHANGELOG,
     label = 'Sensitivity', mod = MOD_ID, repo = REPO_URL, version = scriptVersion,
     scriptPath = thisScriptRef.path, command = '/sens', log = log,
     say = function(t) say(t) end,
@@ -464,10 +385,9 @@ local release = updaterM.release{
 }
 
 local cfg = configM.open('sens')
--- The ranges are what the menu can set; a hand-edited or 0.4.x file is
--- clamped back inside them on load. Settings.schema (5) is the in-table
--- version the legacy conversion below reads - the file layouts are
--- akacross.config's (config/sens/layouts.txt).
+-- The ranges are what the menu can set; a hand-edited or older file is clamped
+-- on load. Settings.schema (5) is the in-table version the legacy conversion
+-- reads; the file layouts are akacross.config's (config/sens/layouts.txt).
 cfg:register('settings', Settings, {schema = {version = 1,
     ranges = {uiScale = {UI_SCALE_MIN, UI_SCALE_MAX}, dpi = {DPI_MIN, DPI_MAX}}}})
 cfg:register('look', Look, {schema = {version = 1,
@@ -494,10 +414,10 @@ if hasUI then Windows.states.Settings[0] = false end
 local migratedFrom
 do
     --[[
-        0.4.x and older, as absolute speeds: {global, zoom, groups = {key = v}}.
-        groups only holds the per-gun rows that were ticked. schema 2 stored CS2
-        ratios (felt ADS = Normal x Zoom), schema 1 / no schema and 3-4 stored the
-        felt speed. The ini predates both and ticked every gun.
+        Legacy absolute speeds: {global, zoom, groups = {key = v}}, groups
+        holding only the ticked per-gun rows. schema 2 stored CS2 ratios (felt
+        ADS = Normal x Zoom); schema 1 / none and 3-4 stored the felt speed. The
+        ini ticked every gun.
     ]]
     local function readLegacyJson()
         if not fileReadable(cfg.dir .. 'multipliers.json') then return nil end
@@ -577,9 +497,8 @@ end
 -- cleared by hand is left alone (akacross.hotkeys).
 bindSet:repair(cfg, 'keybinds')
 
--- Every edit - a control, a rebind, a dragged window - is written two quiet
--- seconds after it settles (cfg:autosave); markDirty only makes the next poll
--- look at once. saveConfig is the explicit Save.
+-- Every edit is written two quiet seconds after it settles (cfg:autosave);
+-- markDirty makes the next poll look at once. saveConfig is the explicit Save.
 local function markDirty() cfg:touch() end
 local function saveConfig() cfg:save() end
 
@@ -642,10 +561,7 @@ local function inVehicle()
     return ok and inCar and true or false
 end
 
---[[
-    An aim camera always counts. Holding RMB counts only on foot: in a car
-    RMB is not an aim, and drive-by aiming has its own camera (55).
-]]
+-- An aim camera always counts; RMB only on foot (drive-by has its own camera, 55).
 local function isAiming(car)
     local ok, mouse = pcall(pad.getMouse)
     return L.isAiming(cameraMode(), car, ok and mouse ~= nil and mouse.rmb ~= 0)
@@ -695,13 +611,10 @@ end
 -- ---------------------------------------------------------------------------
 -- /sens measure - counts per 360 in the real game
 -- ---------------------------------------------------------------------------
---[[
-    Raw counts come from CPad::TempMouseControllerState, this frame's
-    DirectInput read before anything (this script included) scaled it. Yaw is
-    the active camera's m_fHorizontalAngle, unwrapped. The camera processes
-    after scripts, so yaw lags the counts by one frame; the run only ends
-    after the mouse has been still, by which time the two agree.
-]]
+-- Raw counts from CPad::TempMouseControllerState (this frame's DirectInput
+-- read, before any scaling); yaw is the active camera's m_fHorizontalAngle,
+-- unwrapped. The camera processes after scripts, so yaw lags a frame; the run
+-- ends only after the mouse is still.
 local startMeasure, pollMeasure
 do
     local MEASURE_IDLE = 0.6
@@ -1038,8 +951,8 @@ if hasUI then
         actions = {titleAction},
     }
 
-    -- The UI half every mod shares (akacross.app): the menu face with icons,
-    -- the theme, the scale commit, the frame and its cursor/layer wiring.
+    -- akacross.app: the menu face with icons, the theme, the scale commit, the
+    -- frame wiring
     app = ui.appM.new{
         imgui = imgui, scale = scaleM, style = styleM, window = windowM, cursor = cursorM,
         notification = notification, fontAtlas = ui.fontAtlasM, icons = ui.uiM, imguiF = imguiF,
@@ -1067,8 +980,7 @@ if hasUI then
 
     local accentVec  = imgui.ImVec4(ACCENT[1], ACCENT[2], ACCENT[3], 1)
 
-    -- style.card callbacks run every frame, so only rebuild their strings when
-    -- the live state actually changes.
+    -- card strings rebuild only when the live state changes
     local cardTitle, cardRight, cardStatus = "LOOK SCALING ON", "Main  1.000", "On foot: main sensitivity"
     local cardEnabled, cardKind, cardMul, cardWep
     local function refreshCard()
@@ -1118,8 +1030,8 @@ if hasUI then
         return st
     end
 
-    -- Wheel nudging owns the wheel while a row is hovered, so the body must not
-    -- also scroll. The flag lands one frame late, which is fine.
+    -- wheel nudging owns the wheel over a row, so the body doesn't scroll (a
+    -- frame late, which is fine)
     local wheelRowHovered, wheelRowHoveredPrev = false, false
 
     --[[
@@ -1150,8 +1062,7 @@ if hasUI then
         local p = imgui.GetCursorScreenPos()
         local overTrack = imgui.IsWindowHovered()
             and imgui.IsMouseHoveringRect(p, imgui.ImVec2(p.x + sliderW, p.y + h))
-        -- Timed here rather than with IsMouseDoubleClicked, which never fired
-        -- for a second click on the track in testing.
+        -- timed here: IsMouseDoubleClicked never fired for a second click on the track
         local clicked = overTrack and imgui.IsMouseClicked(0)
         local double = false
         if clicked then
@@ -1183,9 +1094,8 @@ if hasUI then
 
         imgui.SameLine(0, gap)
         imgui.PushItemWidth(inputW)
-        -- Only on a frame that drew the real slider: 1.72 counts focusable
-        -- items, and the Dummy frame is one short, so the request would land
-        -- on the slider (and open its own text box) instead.
+        -- only on a frame that drew the real slider: mimgui 1.72 counts focusable
+        -- items, and the Dummy frame is one short
         if st.focus and not intercepted then
             imgui.SetKeyboardFocusHere(0)
             st.focus = false
@@ -1394,8 +1304,7 @@ if hasUI then
         end
     end
 
-    --- Height for a tab body: measured, never guessed. See akacross.style,
-    --- which owns the rule now - this was one of ten identical copies of it.
+    --- Height for a tab body (akacross.style).
     local bodySize = styleM.tabBodySize
 
     local function drawLook()
@@ -1493,8 +1402,7 @@ if hasUI then
         -- Test-look must stop ImGui eating mouse delta, except while chat has
         -- already taken camera input and the panel should remain usable.
         allowInput = menuInteractive,
-        -- Escape still closes while looking. The default is "Escape follows
-        -- the cursor", which would trap you in the menu with no pointer.
+        -- Escape still closes while looking (following the cursor would trap you)
         escape = true,
         onClose = function()
             holdCursor[0] = true
@@ -1596,8 +1504,7 @@ function main()
     -- a config file the schema had to reset was backed up first; say where
     for _, note in ipairs(cfg:notes()) do say(note, CLR_YELLOW) end
 
-    -- moondev screenshot helper opens Windows.states.Settings; keep the loop
-    -- pumping so the first frame is a real menu, not a blank clear.
+    -- keeps the loop pumping, so moondev's first frame is a real menu
     while true do
         wait(0)
         cfg:poll(getGameTimer())
@@ -1611,8 +1518,7 @@ end
 
 function onWindowMessage(msg, wparam, lparam)
     if not hasUI then return end
-    -- An armed rebind takes the key first (Escape included: it cancels the
-    -- rebind rather than closing the menu).
+    -- an armed rebind takes the key first (Escape cancels the rebind)
     if bindSet:message(msg, wparam) then return end
     if ui.windowM.escapeKey(msg, wparam, lparam) then return end
     if msg == 256 or msg == 260 then
