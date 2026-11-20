@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.4")
+script_version("0.5.5")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/sensitivity")
 
@@ -518,15 +518,19 @@ local CAM = {
     MAX    = 3,
 }
 
+-- The per-frame reads through pointers cast once, not a cdata each read.
+CAM.pActive, CAM.pMirror, CAM.pMode = ffi.cast('uint8_t*', CAM.ACTIVE), ffi.cast('int32_t*', CAM.MIRROR), {}
+for i = 0, CAM.MAX - 1 do CAM.pMode[i] = ffi.cast('int16_t*', CAM.BASE + i * CAM.STRIDE + CAM.MODE) end
+
 local function activeCam()
-    local index = ffi.cast('uint8_t*', CAM.ACTIVE)[0]
+    local index = CAM.pActive[0]
     if index < CAM.MAX then return CAM.BASE + index * CAM.STRIDE end
 end
 
 local function readCameraMode()
-    local cam = activeCam()
-    if cam then return ffi.cast('int16_t*', cam + CAM.MODE)[0] end
-    return ffi.cast('int32_t*', CAM.MIRROR)[0]
+    local index = CAM.pActive[0]
+    if index < CAM.MAX then return CAM.pMode[index][0] end
+    return CAM.pMirror[0]
 end
 
 local function cameraMode()
@@ -571,18 +575,19 @@ end
     kind is which row the menu marks: 'main', 'vehicle' or 'ads'. wep is the
     held gun's WEAPONS entry while aiming it, else nil.
 ]]
-local liveState = {}
+local liveState = {args = {}}
 local function liveInfo()
     local info = liveState
     local car = inVehicle()
     local ads = isAiming(car)
     local gun = heldWeapon()
     local wep = ads and WEAPON_BY_ID[gun] or nil
-    info.mul, info.kind = L.multiplier{
-        main = Look.main[0], ads = Look.ads[0], vehicle = Look.vehicle[0],
-        weapon = wep and Weapons[wep.key][0] or nil,
-        aiming = ads, inCar = car, enabled = Settings.Enable[0],
-    }
+    -- one table for L.multiplier's arguments, refilled: this runs every frame
+    local s = info.args
+    s.main, s.ads, s.vehicle = Look.main[0], Look.ads[0], Look.vehicle[0]
+    s.weapon = wep and Weapons[wep.key][0] or nil
+    s.aiming, s.inCar, s.enabled = ads, car, Settings.Enable[0]
+    info.mul, info.kind = L.multiplier(s)
     info.gun = gun
     info.wep = wep
     return info
@@ -1519,7 +1524,7 @@ end
 function onWindowMessage(msg, wparam, lparam)
     if not hasUI then return end
     -- an armed rebind takes the key first (Escape cancels the rebind)
-    if bindSet:message(msg, wparam) then return end
+    if bindSet:message(msg, wparam, lparam) then return end
     if ui.windowM.escapeKey(msg, wparam, lparam) then return end
     if msg == 256 or msg == 260 then
         -- While the menu is up, don't let GTA also handle the test-look key.

@@ -1,6 +1,13 @@
 {
     "entries": [
         {
+            "version": "0.5.5",
+            "changes": [
+                "Left and right Shift, Ctrl and Alt are separate keys: a bind set on one side no longer fires on the other.",
+                "The live multiplier no longer allocates anything each frame."
+            ]
+        },
+        {
             "version": "0.5.4",
             "changes": [
                 "The akacross libraries it shares with the other akacross mods now update on their own, as Shared runtime in Interface > Updates: a fix to them no longer waits for a new version of this mod."
