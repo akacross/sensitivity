@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.6
+
+Built on shared runtime 1.3.0. sensitivity behaves as before.
+
+- **Interface code on the Dear ImGui 1.93.1 API.** `/sens` runs on whichever mimgui build you picked (1.72 by default) through the runtime's compatibility layer.
+- **Shared runtime 1.3.0.** Updates and downloads go through the runtime's built-in HTTPS client.
+- **Manifest.** Every file is pinned to v0.5.6 and the runtime files to runtime v1.3.0, with hashes, so a modified or missing file is repaired from the release.
+
 ## 0.5.3
 
 Shared-runtime catch-up: sensitivity stays out of the way of open.mp launcher 1.7's in-game server browser too.

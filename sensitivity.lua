@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.5")
+script_version("0.5.6")
 script_authors("akacross")
 script_url("https://gitlab.com/akacross/sensitivity")
 
@@ -1427,24 +1427,24 @@ if hasUI then
                 if imgui.BeginTabItem("Look") then
                     wheelRowHoveredPrev, wheelRowHovered = wheelRowHovered, false
                     local flags = wheelRowHoveredPrev and imgui.WindowFlags.NoScrollWithMouse or 0
-                    if imgui.BeginChild("##sensLookBody", bodySize(), false, flags) then drawLook() end
+                    if imgui.BeginChild("##sensLookBody", bodySize(), imgui.ChildFlags.None, flags) then drawLook() end
                     imgui.EndChild()
                     imgui.EndTabItem()
                 end
                 if imgui.BeginTabItem("Keybinds") then
-                    if imgui.BeginChild("##sensBindBody", bodySize(), false) then
+                    if imgui.BeginChild("##sensBindBody", bodySize()) then
                         bindSet:render()
                     end
                     imgui.EndChild()
                     imgui.EndTabItem()
                 end
                 if imgui.BeginTabItem("Interface") then
-                    if imgui.BeginChild("##sensIfaceBody", bodySize(), false) then drawInterface() end
+                    if imgui.BeginChild("##sensIfaceBody", bodySize()) then drawInterface() end
                     imgui.EndChild()
                     imgui.EndTabItem()
                 end
                 if imgui.BeginTabItem("About") then
-                    if imgui.BeginChild("##sensAboutBody", bodySize(), false) then drawAbout() end
+                    if imgui.BeginChild("##sensAboutBody", bodySize()) then drawAbout() end
                     imgui.EndChild()
                     imgui.EndTabItem()
                 end
