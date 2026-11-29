@@ -1,9 +1,9 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.6")
+script_version("0.5.7")
 script_authors("akacross")
-script_url("https://gitlab.com/akacross/sensitivity")
+script_url("https://github.com/akacross/sensitivity")
 
 -- Profiler first (akacross.perf): it has to see every wait() and event handler
 -- this script registers. Inert until /perf turns it on for every mod at once.
@@ -34,7 +34,7 @@ local scriptName    = thisScriptRef.name
 local scriptVersion = tostring(thisScriptRef.version or '')
 local shortName     = "sensitivity"
 local MOD_ID        = 'sensitivity'
-local REPO_URL      = 'https://gitlab.com/akacross/sensitivity'
+local REPO_URL      = 'https://updates.akacross.com/akacross/sensitivity'
 local RELEASE_REF   = 'v' .. scriptVersion
 
 local terminating = false

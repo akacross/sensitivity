@@ -91,7 +91,7 @@ The release copy is synced from the MoonLoader working tree with:
 ```
 
 The complete menu and its input transitions are tested headlessly with
-[moondev](https://gitlab.com/akacross/moondev).
+[moondev](https://github.com/akacross/moondev).
 
 ## Licence
 
