@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.7")
+script_version("0.5.8")
 script_authors("akacross")
 script_url("https://github.com/akacross/sensitivity")
 
@@ -1358,7 +1358,6 @@ if hasUI then
     local function drawInterface()
         INTERFACE_OPTS.uiScale = Settings.uiScale
         ui.interfaceM.render(INTERFACE_OPTS)
-        ui.updateUiM.section(release)
     end
 
     local function drawAbout()
@@ -1387,6 +1386,35 @@ if hasUI then
             entry.open = Windows.states.Settings
         end
     end
+
+    -- Save / Copy / Reset to defaults / Close (akacross.style).
+    local settingsFooter = styleM.footer{
+        save = function()
+            saveConfig()
+            notification.Notification(scriptName, "Settings saved.", "success", 5.0)
+        end,
+        extra = function()
+            if imgui.Button("Copy") then copySettings() end
+            imguiF.CustomTooltip("Copy main, multipliers and DPI.")
+        end,
+        reset = function()
+            local keptX = Windows.positions.Settings.x
+            local keptY = Windows.positions.Settings.y
+            cfg:reset()
+            bindSet:reset()   -- cjc cannot reset binds; the set restores its own
+            ui.interfaceM.resync(Settings.uiScale)
+            rebindWindowConfig()
+            local pos = Windows.positions.Settings
+            pos.x, pos.y = keptX, keptY
+            Windows.states.Settings[0] = true
+            Settings.schema[0] = 5
+            dpiPending = nil
+            app:requestScale()
+            saveConfig()
+            notification.Notification(scriptName, "Settings reset to defaults.", "warn", 6.0)
+        end,
+        close = function() Windows.states.Settings[0] = false end,
+    }
 
     windows:add('sensitivity', {
         open = Windows.states.Settings,
@@ -1443,6 +1471,11 @@ if hasUI then
                     imgui.EndChild()
                     imgui.EndTabItem()
                 end
+                if imgui.BeginTabItem("Updates") then
+                    if imgui.BeginChild("##sensUpdBody", bodySize()) then ui.updateUiM.tab(release) end
+                    imgui.EndChild()
+                    imgui.EndTabItem()
+                end
                 if imgui.BeginTabItem("About") then
                     if imgui.BeginChild("##sensAboutBody", bodySize()) then drawAbout() end
                     imgui.EndChild()
@@ -1451,33 +1484,7 @@ if hasUI then
                 imgui.EndTabBar()
             end
 
-            imgui.Separator()
-            if imgui.Button("Save") then
-                saveConfig()
-                notification.Notification(scriptName, "Settings saved.", "success", 5.0)
-            end
-            imgui.SameLine()
-            if imgui.Button("Copy") then copySettings() end
-            imguiF.CustomTooltip("Copy main, multipliers and DPI.")
-            imgui.SameLine()
-            if imgui.Button("Reset to defaults") then
-                local keptX = Windows.positions.Settings.x
-                local keptY = Windows.positions.Settings.y
-                cfg:reset()
-                bindSet:reset()   -- cjc cannot reset binds; the set restores its own
-                ui.interfaceM.resync(Settings.uiScale)
-                rebindWindowConfig()
-                local pos = Windows.positions.Settings
-                pos.x, pos.y = keptX, keptY
-                Windows.states.Settings[0] = true
-                Settings.schema[0] = 5
-                dpiPending = nil
-                app:requestScale()
-                saveConfig()
-                notification.Notification(scriptName, "Settings reset to defaults.", "warn", 6.0)
-            end
-            imgui.SameLine()
-            if imgui.Button("Close") then Windows.states.Settings[0] = false end
+            settingsFooter()
         end,
     })
 
