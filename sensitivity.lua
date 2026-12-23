@@ -145,7 +145,9 @@ local function bootstrapDeps()
     fetch(url, path, function(file) return loadfile(file) ~= nil end)
     return true
 end
-if bootstrapDeps() then
+-- 64-bit (ReSAMP's MoonLoader): the releases it would fetch are 32-bit, and deps.lua is
+-- installed in lib64. bootstrapDeps itself stays the shared copy (entry_check).
+if not (jit and jit.arch == 'x64') and bootstrapDeps() then
     function main() wait(-1) end
     return
 end
@@ -519,12 +521,14 @@ local CAM = {
 }
 
 -- The per-frame reads through pointers cast once, not a cdata each read.
-CAM.pActive, CAM.pMirror, CAM.pMode = ffi.cast('uint8_t*', CAM.ACTIVE), ffi.cast('int32_t*', CAM.MIRROR), {}
-for i = 0, CAM.MAX - 1 do CAM.pMode[i] = ffi.cast('int16_t*', CAM.BASE + i * CAM.STRIDE + CAM.MODE) end
-
-local function activeCam()
-    local index = CAM.pActive[0]
-    if index < CAM.MAX then return CAM.BASE + index * CAM.STRIDE end
+-- (akacross.platform: the addresses on 32-bit, ReSAMP's own camera on 64-bit)
+CAM.ptr = require('akacross.platform').ptr
+CAM.pActive, CAM.pMirror, CAM.pMode = CAM.ptr('uint8_t*', CAM.ACTIVE), CAM.ptr('int32_t*', CAM.MIRROR), {}
+CAM.pYaw, CAM.pFov = {}, {}
+for i = 0, CAM.MAX - 1 do
+    local cam = CAM.BASE + i * CAM.STRIDE
+    CAM.pMode[i] = CAM.ptr('int16_t*', cam + CAM.MODE)
+    CAM.pYaw[i], CAM.pFov[i] = CAM.ptr('float*', cam + CAM.YAW), CAM.ptr('float*', cam + CAM.FOV)
 end
 
 local function readCameraMode()
@@ -542,9 +546,9 @@ end
 --- Active camera's yaw (radians) and FOV, or nil.
 local function cameraYawFov()
     local ok, yaw, fov = pcall(function()
-        local cam = activeCam()
-        if not cam then return nil end
-        return ffi.cast('float*', cam + CAM.YAW)[0], ffi.cast('float*', cam + CAM.FOV)[0]
+        local index = CAM.pActive[0]
+        if index >= CAM.MAX then return nil end
+        return CAM.pYaw[index][0], CAM.pFov[index][0]
     end)
     if ok then return yaw, fov end
 end
