@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 script_name("sensitivity")
 script_description("One look sensitivity, with aim, vehicle and per-weapon multipliers.")
-script_version("0.5.8")
+script_version("0.5.9")
 script_authors("akacross")
 script_url("https://github.com/akacross/sensitivity")
 
